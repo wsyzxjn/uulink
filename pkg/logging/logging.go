@@ -4,8 +4,93 @@ package logging
 import (
 	"fmt"
 	"log"
+	"sync"
 	"sync/atomic"
+	"time"
 )
+
+// Entry represents a structured log line captured by the in-memory ring buffer
+// and broadcast to live dashboard subscribers.
+type Entry struct {
+	ID        uint64 `json:"id"`
+	Timestamp string `json:"timestamp"`
+	Level     string `json:"level"`
+	Message   string `json:"message"`
+}
+
+const maxHistoryEntries = 500
+
+var (
+	historyMu   sync.RWMutex
+	historyBuf  []Entry
+	nextEntryID atomic.Uint64
+	subsMu      sync.Mutex
+	subscribers = map[chan Entry]struct{}{}
+)
+
+// Recent returns up to limit most recent log entries in chronological order.
+func Recent(limit int) []Entry {
+	historyMu.RLock()
+	defer historyMu.RUnlock()
+	if len(historyBuf) == 0 {
+		return []Entry{}
+	}
+	if limit <= 0 || limit >= len(historyBuf) {
+		out := make([]Entry, len(historyBuf))
+		copy(out, historyBuf)
+		return out
+	}
+	start := len(historyBuf) - limit
+	out := make([]Entry, limit)
+	copy(out, historyBuf[start:])
+	return out
+}
+
+// Subscribe registers a channel to receive live log entries and returns an
+// unsubscribe function. Slow subscribers drop messages rather than blocking.
+func Subscribe(bufferSize int) (<-chan Entry, func()) {
+	if bufferSize <= 0 {
+		bufferSize = 64
+	}
+	ch := make(chan Entry, bufferSize)
+	subsMu.Lock()
+	subscribers[ch] = struct{}{}
+	subsMu.Unlock()
+	return ch, func() {
+		subsMu.Lock()
+		if _, ok := subscribers[ch]; ok {
+			delete(subscribers, ch)
+			close(ch)
+		}
+		subsMu.Unlock()
+	}
+}
+
+func recordEntry(level Level, msg string) {
+	entry := Entry{
+		ID:        nextEntryID.Add(1),
+		Timestamp: time.Now().Format(time.RFC3339),
+		Level:     level.String(),
+		Message:   msg,
+	}
+	historyMu.Lock()
+	if len(historyBuf) >= maxHistoryEntries {
+		copy(historyBuf, historyBuf[1:])
+		historyBuf[len(historyBuf)-1] = entry
+	} else {
+		historyBuf = append(historyBuf, entry)
+	}
+	historyMu.Unlock()
+
+	subsMu.Lock()
+	for ch := range subscribers {
+		select {
+		case ch <- entry:
+		default:
+		}
+	}
+	subsMu.Unlock()
+}
 
 // Level is the severity of a log message.
 type Level int32
@@ -62,7 +147,9 @@ func emit(level Level, format string, args ...any) {
 	if !enabled(level) {
 		return
 	}
-	log.Printf(level.String()+" "+format, args...)
+	msg := fmt.Sprintf(format, args...)
+	recordEntry(level, msg)
+	log.Printf("%s %s", level.String(), msg)
 }
 
 // Debugf logs a debug-level message.

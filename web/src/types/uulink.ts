@@ -1,0 +1,207 @@
+export type NavTab =
+  | 'overview'
+  | 'devices'
+  | 'share'
+  | 'mappings'
+  | 'logs'
+  | 'settings';
+
+export interface PortMapping {
+  rule_id?: string;
+  local_host?: string;
+  local_port?: number | string;
+  remote_host?: string;
+  remote_port?: number | string;
+  range?: string;
+}
+
+export interface TunnelRule {
+  ID: string;
+  LocalHost: string;
+  LocalPort: number;
+  TargetHost: string;
+  TargetPort: number;
+}
+
+export interface NetworkSettings {
+  stun_servers?: string[] | null;
+  api_timeout_seconds?: number;
+  signaling_timeout_seconds?: number;
+  control_ack_timeout_seconds?: number;
+  transport_timeout_seconds?: number;
+  connect_timeout_seconds?: number;
+  half_close_timeout_seconds?: number;
+  keepalive_seconds?: number;
+  udp_buffer_bytes?: number;
+  sctp_receive_buffer_bytes?: number;
+  sctp_min_cwnd_bytes?: number;
+  sctp_rto_max_ms?: number;
+  file_buffer_bytes?: number;
+  file_buffer_wait_seconds?: number;
+  max_in_flight?: number;
+  session_limit?: number;
+}
+
+export interface DashboardStatus {
+  api_version?: number;
+  version: string;
+  commit: string;
+  build_date: string;
+  version_full: string;
+  goos: string;
+  goarch: string;
+  config_path: string;
+  uptime_seconds: number;
+  log_level: string;
+  hostname: string;
+  platform: number;
+  client_id: string;
+  device_id: string;
+  user_id: string;
+  has_jwt: boolean;
+  unbound_device: string;
+  share_id: string;
+  custom_code: string;
+  session_mode: 'auto' | 'manual' | string;
+  sessions: number;
+  allow_lan: boolean;
+  allowed_ports: number[] | null;
+  mappings_count: number;
+  active_tunnels: number;
+  total_tunnels: number;
+}
+
+export interface AccountInfo {
+  logged_in: boolean;
+  valid: boolean;
+  user_id?: string;
+  nickname?: string;
+  device_id?: string;
+  client_id?: string;
+  hostname?: string;
+  error?: string;
+}
+
+export interface DeviceInfo {
+  device_id: string;
+  alias: string;
+  status: string;
+  platform: number;
+  client_id: string;
+  version_name: string;
+  is_current: boolean;
+}
+
+export interface ConfigPayload {
+  hostname: string;
+  platform: number;
+  allow_lan: boolean;
+  allowed_ports: number[] | null;
+  session_mode: 'auto' | 'manual' | string;
+  sessions: number;
+  custom_code: string;
+  share_id: string;
+  share_code: string;
+  mappings: PortMapping[];
+  network: NetworkSettings;
+  log_level?: string;
+  client_id: string;
+  device_id: string;
+  user_id: string;
+  unbound_device_id: string;
+  has_jwt: boolean;
+}
+
+export type TunnelKind = 'serve' | 'connect' | 'share_serve' | 'share_join';
+export type TunnelStatus = 'starting' | 'running' | 'reconnecting' | 'stopped' | 'error';
+
+export interface ManagedTunnel {
+  id: string;
+  kind: TunnelKind;
+  label: string;
+  status: TunnelStatus;
+  device_id?: string;
+  share_id?: string;
+  share_code?: string;
+  custom_code?: string;
+  auth_mode?: string;
+  transport?: string;
+  config_url?: string;
+  sessions: number;
+  rules: TunnelRule[];
+  allow_lan: boolean;
+  lan_discovery: boolean;
+  lan_motd?: string;
+  publish_url?: string;
+  started_at: string;
+  last_error?: string;
+  restarts: number;
+  path_mode?: 'direct' | 'relay' | string;
+  rtt_ms?: number;
+  active_sessions?: number;
+  active_streams?: number;
+  total_streams?: number;
+  bytes_sent?: number;
+  bytes_received?: number;
+  tx_bps?: number;
+  rx_bps?: number;
+  local_addr?: string;
+  remote_addr?: string;
+}
+
+export interface StartTunnelRequest {
+  kind: TunnelKind;
+  label?: string;
+  device_id?: string;
+  config_url?: string;
+  share_id?: string;
+  share_code?: string;
+  custom?: boolean;
+  custom_code?: string;
+  auth_mode?: string;
+  use_account?: boolean;
+  publish_url?: string;
+  publish_secret?: string;
+  transport?: 'auto' | 'relay';
+  p2p_timeout_seconds?: number;
+  sessions?: string;
+  allow_lan?: boolean;
+  allowed_ports?: string;
+  lan_discovery?: boolean;
+  lan_motd?: string;
+  mappings?: PortMapping[];
+  use_config_mappings?: boolean;
+}
+
+export interface QRLoginStatus {
+  active: boolean;
+  status: 'idle' | 'pending' | 'scanned' | 'confirmed' | 'expired' | 'error';
+  qrcode_url?: string;
+  user_id?: string;
+  nickname?: string;
+  error?: string;
+  updated_at?: string;
+}
+
+export interface LogEntry {
+  id: number;
+  timestamp: string;
+  level: 'DEBUG' | 'INFO' | 'WARN' | 'ERROR' | string;
+  message: string;
+}
+
+export interface BackendNode {
+  id: string;
+  name: string;
+  url: string;
+  token?: string;
+}
+
+export interface BackendProbeResult {
+  state: 'checking' | 'online' | 'unauthorized' | 'offline';
+  latencyMs?: number;
+  hostname?: string;
+  version?: string;
+  activeTunnels?: number;
+  error?: string;
+}

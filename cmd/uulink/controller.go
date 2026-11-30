@@ -259,6 +259,7 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 		return err
 	}
 	tun.SetSecurityPolicy(secPolicy)
+	defer attachTelemetry(ctx, p, adaptivePool, tun)()
 	close(wired)
 	// Registered once tun exists: earlier messages are replayed to it.
 	onEarlyData := earlyDataHandler(p, tun.EnableEarlyData, true)

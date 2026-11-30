@@ -263,6 +263,14 @@ type StreamReleaser interface {
 	ReleaseStream(ruleID, streamID string)
 }
 
+// Stats holds a live snapshot of forwarded stream and byte counters.
+type Stats struct {
+	ActiveStreams int    `json:"active_streams"`
+	TotalStreams  uint64 `json:"total_streams"`
+	BytesSent     uint64 `json:"bytes_sent"`
+	BytesReceived uint64 `json:"bytes_received"`
+}
+
 // Tunnel manages one or more local mapping rules and all PM streams.
 type Tunnel struct {
 	network        settings.Network
@@ -278,6 +286,11 @@ type Tunnel struct {
 	remoteLogged   bool
 	maxInFlight    int
 	earlyData      atomic.Bool
+
+	activeStreams atomic.Int64
+	totalStreams  atomic.Uint64
+	bytesSent     atomic.Uint64
+	bytesReceived atomic.Uint64
 }
 
 // stream is one forwarded TCP connection.
@@ -442,6 +455,20 @@ func (t *Tunnel) MaxInFlight() int {
 	return t.effectiveMaxInFlight()
 }
 
+// Stats returns a lock-free snapshot of active/total streams and bytes transferred.
+func (t *Tunnel) Stats() Stats {
+	active := int(t.activeStreams.Load())
+	if active < 0 {
+		active = 0
+	}
+	return Stats{
+		ActiveStreams: active,
+		TotalStreams:  t.totalStreams.Load(),
+		BytesSent:     t.bytesSent.Load(),
+		BytesReceived: t.bytesReceived.Load(),
+	}
+}
+
 func (t *Tunnel) effectiveMaxInFlight() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -536,7 +563,7 @@ func (t *Tunnel) acceptLoop(rule Rule, ln net.Listener) {
 		t.configureTCPConn(conn)
 		streamID := t.nextStreamID(rule.ID)
 		s := t.newStream(rule.ID, streamID, conn)
-		t.streams.Store(streamKey(rule.ID, streamID), s)
+		t.registerStream(streamKey(rule.ID, streamID), s)
 		msg, err := newConnectMsg(rule.ID, streamID, rule.TargetHost, rule.TargetPort)
 		if err != nil {
 			logging.Errorf("[tunnel] build connect error: %v", err)
@@ -667,7 +694,7 @@ func (t *Tunnel) handleConnect(frame *gvpb.PortMappingFrame) {
 	// transport's receive goroutine: an unreachable target must not hold up
 	// every other stream for the connect timeout.
 	s := t.newStream(frame.RuleID, frame.StreamID, nil)
-	t.streams.Store(streamKey(frame.RuleID, frame.StreamID), s)
+	t.registerStream(streamKey(frame.RuleID, frame.StreamID), s)
 	go t.dialStream(s, target.TargetHost, target.TargetPort)
 }
 
@@ -760,10 +787,17 @@ func (t *Tunnel) releaseBinding(ruleID, streamID string) {
 // negative SYN_ACK for a failed dial) is sent, and only then is the sender
 // told that the stream is gone. Nothing is ever sent for a stream after its
 // transport binding has been released.
+func (t *Tunnel) registerStream(key string, s *stream) {
+	t.streams.Store(key, s)
+	t.activeStreams.Add(1)
+	t.totalStreams.Add(1)
+}
+
 func (t *Tunnel) removeStream(s *stream, final gvpb.FrameType) {
 	if !t.streams.CompareAndDelete(streamKey(s.ruleID, s.id), s) {
 		return
 	}
+	t.activeStreams.Add(-1)
 	s.close()
 	switch final {
 	case gvpb.TypeFin:
@@ -999,6 +1033,7 @@ func (s *stream) writeData(payload []byte) bool {
 		s.tunnel.removeStream(s, gvpb.TypeFin)
 		return false
 	}
+	s.tunnel.bytesReceived.Add(uint64(len(payload)))
 	msg, err := newACKMsg(s.ruleID, s.id)
 	if err == nil {
 		err = s.tunnel.send(s.ruleID, s.id, gvpb.TypeDataAck, msg)
@@ -1069,6 +1104,7 @@ func (s *stream) readLoop(early bool) {
 				}
 				return
 			}
+			s.tunnel.bytesSent.Add(uint64(n))
 		}
 		if err != nil {
 			if err != io.EOF {

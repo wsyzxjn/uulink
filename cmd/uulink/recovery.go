@@ -125,21 +125,44 @@ func recoverTunnel(run func(ctx context.Context) error) error {
 		<-ctx.Done()
 		stop()
 	}()
+	return recoverTunnelContext(ctx, nil, run)
+}
+
+func recoverTunnelContext(ctx context.Context, onEvent func(status string, err error), run func(ctx context.Context) error) error {
 	for attempt := 0; ; attempt++ {
+		if onEvent != nil {
+			if attempt == 0 {
+				onEvent("running", nil)
+			} else {
+				onEvent("reconnecting", nil)
+			}
+		}
 		start := time.Now()
 		err := run(ctx)
 		if err == nil || ctx.Err() != nil {
+			if onEvent != nil {
+				onEvent("stopped", nil)
+			}
 			return nil
 		}
 		if isPermanentError(err) {
+			if onEvent != nil {
+				onEvent("error", err)
+			}
 			return err
 		}
 		if time.Since(start) > time.Minute {
 			attempt = 0
 		}
 		delay := recoveryDelayForError(err, attempt)
+		if onEvent != nil {
+			onEvent("reconnecting", err)
+		}
 		logging.Warnf("[recovery] %v; reconnecting in %s", err, delay.Round(time.Millisecond))
 		if !waitRecovery(ctx, delay) {
+			if onEvent != nil {
+				onEvent("stopped", nil)
+			}
 			return nil
 		}
 	}
@@ -158,10 +181,24 @@ var relayProbeAfter = time.Minute
 //
 // run calls ready when its transport is ready; later calls are ignored.
 func runWithRelayFallback(initial peer.TransportMode, p2pTimeout time.Duration, run func(ctx context.Context, mode peer.TransportMode, ready func()) error) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+	return runWithRelayFallbackContext(ctx, initial, p2pTimeout, nil, run)
+}
+
+func runWithRelayFallbackContext(ctx context.Context, initial peer.TransportMode, p2pTimeout time.Duration, onEvent func(status string, err error), run func(ctx context.Context, mode peer.TransportMode, ready func()) error) error {
 	fallback := &relayFallback{initial: initial, mode: initial, p2pTimeout: p2pTimeout}
-	return recoverTunnel(func(ctx context.Context) error {
+	return recoverTunnelContext(ctx, onEvent, func(ctx context.Context) error {
 		var readyAt atomic.Int64
-		err := run(ctx, fallback.mode, func() { readyAt.CompareAndSwap(0, time.Now().UnixNano()) })
+		err := run(ctx, fallback.mode, func() {
+			if readyAt.CompareAndSwap(0, time.Now().UnixNano()) && onEvent != nil {
+				onEvent("running", nil)
+			}
+		})
 		// A clean exit, a shutdown or a permanent error ends recoverTunnel, so
 		// there is no next attempt to choose a mode for.
 		if err == nil || ctx.Err() != nil || isPermanentError(err) {

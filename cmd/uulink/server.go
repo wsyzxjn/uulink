@@ -55,6 +55,8 @@ type guestShareOptions struct {
 	// PublishURL, when set, receives the share configuration as JSON.
 	PublishURL    string
 	PublishSecret string
+	// OnShareReady, when set, is notified once the share connect ID and code are ready.
+	OnShareReady func(connectID, connectCode string)
 }
 
 func doGuestServe(ctx context.Context, client *api.Client, cfg *auth.Config, rules []tunnel.Rule, roomFile string, shareOptions guestShareOptions, policy tunnel.SecurityPolicy, targetSessions int) error {
@@ -249,6 +251,9 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 		} else {
 			logging.Infof("guest share ready: connect_id=%s connect_code=%s", current.ConnectID, current.ConnectCode)
 		}
+		if shareOptions.OnShareReady != nil {
+			shareOptions.OnShareReady(current.ConnectID, current.ConnectCode)
+		}
 		if shareOptions.ConfigPath != "" && (cfg.ShareID != current.ConnectID || cfg.CustomCode != shareOptions.CustomCode) {
 			// Remember the share so the same ID and custom code are reused
 			// next time this server starts.
@@ -306,6 +311,7 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 		return err
 	}
 	tun.SetSecurityPolicy(policy)
+	defer attachTelemetry(ctx, p, adaptivePool, tun)()
 	close(wired)
 
 	expandSet := newSessionSet(ctx)

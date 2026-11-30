@@ -98,9 +98,18 @@ func BuildHeaders(cfg *Config, ts string) map[string]string {
 	return headers
 }
 
+// APIConfig configures the optional HTTP control API for standalone web consoles.
+// Disabled by default; when enabled, Bearer token authentication is always enforced.
+type APIConfig struct {
+	Enabled bool   `json:"enabled,omitempty"`
+	Listen  string `json:"listen,omitempty"`
+	Token   string `json:"token,omitempty"`
+}
+
 // Config holds credentials and identifiers for UU Remote API auth.
 type Config struct {
 	APIBaseURL      string           `json:"api_base_url,omitempty"`
+	API             APIConfig        `json:"api,omitzero"`
 	ClientProfile   ClientProfile    `json:"client_profile,omitzero"`
 	Devices         DeviceProfiles   `json:"devices,omitzero"`
 	Network         settings.Network `json:"network,omitzero"`
@@ -195,7 +204,7 @@ func knownConfigKeys() []string {
 		"hostname", "guest_id", "platform", "mappings", "allow_lan", "allowed_ports",
 		"session_mode", "sessions", "version_name", "version_code", "streamer_version",
 		"custom_code", "share_id", "share_code", "unbound_client_id", "unbound_device_id",
-		"api_base_url", "client_profile", "devices", "network", "unbound_platform",
+		"api_base_url", "api", "client_profile", "devices", "network", "unbound_platform",
 	)
 }
 

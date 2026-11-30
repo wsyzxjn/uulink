@@ -1,4 +1,9 @@
 {
+  "api": {
+    "enabled": false,
+    "listen": "127.0.0.1:19800",
+    "token": ""
+  },
   "platform": 0,
   "version_name": "",
   "version_code": "",

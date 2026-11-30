@@ -120,10 +120,28 @@ func runShareServe(g *globalOptions, opts *shareServeOptions) error {
 		return err
 	}
 	client := api.NewClient(cfg)
+	serveLabel := "远程协助 · 临时协助码"
+	if useCustom {
+		serveLabel = "远程协助 · 固定验证码"
+	}
+	serveMeta := managedTunnel{
+		Kind:       "share_serve",
+		Label:      serveLabel,
+		CustomCode: customCode,
+		AuthMode:   string(authMode),
+		Transport:  "auto",
+		Sessions:   sessions.target,
+		Rules:      rules,
+		AllowLAN:   policy.AllowLAN,
+		PublishURL: opts.publishURL,
+	}
 
 	if opts.account {
-		return recoverTunnel(func(ctx context.Context) error {
-			return doGuestServe(ctx, client, cfg, rules, opts.roomFile, shareOptions, policy, sessions.target)
+		return runWithControlAPI(g, cfg, serveMeta, func(ctx context.Context, onEvent func(string, error), onShareReady func(string, string)) error {
+			shareOptions.OnShareReady = onShareReady
+			return recoverTunnelContext(ctx, onEvent, func(runCtx context.Context) error {
+				return doGuestServe(runCtx, client, cfg, rules, opts.roomFile, shareOptions, policy, sessions.target)
+			})
 		})
 	}
 	// A fixed custom code has to keep its published identity, so that mode
@@ -131,12 +149,18 @@ func runShareServe(g *globalOptions, opts *shareServeOptions) error {
 	// a relay. A fixed manual pool still mints every room up front, which
 	// keeps -room-file usable for controllers that join by hand.
 	if sessions.target > 1 && !useCustom && !sessions.auto {
-		return recoverTunnel(func(ctx context.Context) error {
-			return doMultiSessionUnboundGuestServe(ctx, cfg, rules, opts.roomFile, shareOptions, policy, sessions.target)
+		return runWithControlAPI(g, cfg, serveMeta, func(ctx context.Context, onEvent func(string, error), onShareReady func(string, string)) error {
+			shareOptions.OnShareReady = onShareReady
+			return recoverTunnelContext(ctx, onEvent, func(runCtx context.Context) error {
+				return doMultiSessionUnboundGuestServe(runCtx, cfg, rules, opts.roomFile, shareOptions, policy, sessions.target)
+			})
 		})
 	}
-	return recoverTunnel(func(ctx context.Context) error {
-		return doUnboundGuestServe(ctx, client, cfg, rules, opts.roomFile, shareOptions, policy, sessions.target)
+	return runWithControlAPI(g, cfg, serveMeta, func(ctx context.Context, onEvent func(string, error), onShareReady func(string, string)) error {
+		shareOptions.OnShareReady = onShareReady
+		return recoverTunnelContext(ctx, onEvent, func(runCtx context.Context) error {
+			return doUnboundGuestServe(runCtx, client, cfg, rules, opts.roomFile, shareOptions, policy, sessions.target)
+		})
 	})
 }
 
@@ -236,14 +260,28 @@ func runShareJoin(g *globalOptions, opts *shareJoinOptions) error {
 	if len(shares) > 1 {
 		// Pooled sessions fall back to relay one at a time and never return
 		// errP2PTimeout, so readiness is not needed to leave the fallback.
-		return runWithRelayFallback(transportMode, opts.ctrl.p2pTimeout, func(ctx context.Context, mode peer.TransportMode, _ func()) error {
-			return doMultiSessionController(ctx, client, cfg, rules, shares, multiSessionControllerOptions{
-				transportMode: mode,
-				useGuest:      guest,
-				shareIDs:      id,
-				shareCodes:    code,
-				p2pTimeout:    opts.ctrl.p2pTimeout,
-			}, policy)
+		joinMeta := managedTunnel{
+			Kind:         "share_join",
+			Label:        "远程协助连接 · " + id,
+			ShareID:      id,
+			ShareCode:    code,
+			Transport:    string(transportMode),
+			Sessions:     len(shares),
+			Rules:        rules,
+			AllowLAN:     policy.AllowLAN,
+			LanDiscovery: opts.ctrl.lanDiscovery,
+			LanMotd:      opts.ctrl.lanMotd,
+		}
+		return runWithControlAPI(g, cfg, joinMeta, func(ctx context.Context, onEvent func(string, error), _ func(string, string)) error {
+			return runWithRelayFallbackContext(ctx, transportMode, opts.ctrl.p2pTimeout, onEvent, func(runCtx context.Context, mode peer.TransportMode, _ func()) error {
+				return doMultiSessionController(runCtx, client, cfg, rules, shares, multiSessionControllerOptions{
+					transportMode: mode,
+					useGuest:      guest,
+					shareIDs:      id,
+					shareCodes:    code,
+					p2pTimeout:    opts.ctrl.p2pTimeout,
+				}, policy)
+			})
 		})
 	}
 
@@ -265,10 +303,24 @@ func runShareJoin(g *globalOptions, opts *shareJoinOptions) error {
 		configPath:        g.configPath,
 		p2pTimeout:        opts.ctrl.p2pTimeout,
 	}
-	return runWithRelayFallback(transportMode, opts.ctrl.p2pTimeout, func(ctx context.Context, mode peer.TransportMode, ready func()) error {
-		controller.transportMode = mode
-		controller.onReady = ready
-		return runController(ctx, client, cfg, policy, controller)
+	joinMeta := managedTunnel{
+		Kind:         "share_join",
+		Label:        "远程协助连接 · " + id,
+		ShareID:      id,
+		ShareCode:    code,
+		Transport:    string(transportMode),
+		Sessions:     sessions.target,
+		Rules:        rules,
+		AllowLAN:     policy.AllowLAN,
+		LanDiscovery: opts.ctrl.lanDiscovery,
+		LanMotd:      opts.ctrl.lanMotd,
+	}
+	return runWithControlAPI(g, cfg, joinMeta, func(ctx context.Context, onEvent func(string, error), _ func(string, string)) error {
+		return runWithRelayFallbackContext(ctx, transportMode, opts.ctrl.p2pTimeout, onEvent, func(runCtx context.Context, mode peer.TransportMode, ready func()) error {
+			controller.transportMode = mode
+			controller.onReady = ready
+			return runController(runCtx, client, cfg, policy, controller)
+		})
 	})
 }
 

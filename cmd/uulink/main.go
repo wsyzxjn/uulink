@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/wsyzxjn/uulink/pkg/auth"
 	"github.com/wsyzxjn/uulink/pkg/logging"
 )
 
@@ -130,6 +131,14 @@ func run(args []string, stdout io.Writer) error {
 			// A distributed zero-argument client: connect with the baked URL.
 			rest = []string{"connect"}
 		} else {
+			if cfg, err := auth.LoadConfigFile(g.configPath); err == nil && cfg.API.Enabled {
+				level, err := logging.ParseLevel(g.logLevel)
+				if err != nil {
+					return usageErrorf("parse log level: %w", err)
+				}
+				logging.SetLevel(level)
+				return runControlAPIDaemon(g, cfg)
+			}
 			printRootUsage(stdout, root)
 			return usageErrorf("no command given")
 		}

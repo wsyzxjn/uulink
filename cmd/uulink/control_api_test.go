@@ -1,0 +1,255 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/wsyzxjn/uulink/pkg/auth"
+	"github.com/wsyzxjn/uulink/pkg/logging"
+)
+
+func TestDashboardServerAPI(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if _, err := auth.LoadOrInitConfigFile(cfgPath); err != nil {
+		t.Fatalf("init config: %v", err)
+	}
+
+	srv := &dashboardServer{
+		configPath: cfgPath,
+		token:      "test-dashboard-token",
+		startedAt:  time.Now(),
+		tunnels:    make(map[string]*managedTunnel),
+		qr:         qrLoginState{Status: "idle"},
+	}
+	mux := http.NewServeMux()
+	srv.registerRoutes(mux)
+	handler := srv.withMiddleware(mux)
+	authReq := func(method, target string, body *bytes.Buffer) *http.Request {
+		var r *http.Request
+		if body != nil {
+			r = httptest.NewRequest(method, target, body)
+		} else {
+			r = httptest.NewRequest(method, target, nil)
+		}
+		r.Header.Set("Authorization", "Bearer test-dashboard-token")
+		return r
+	}
+
+	// 1. GET /api/status
+	req := authReq(http.MethodGet, "/api/status", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var status map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if status["client_id"] == "" {
+		t.Fatalf("expected non-empty client_id in status: %v", status)
+	}
+
+	// 2. PUT /api/config with mappings and settings
+	payload := `{
+		"hostname": "studio-mac",
+		"allow_lan": true,
+		"allowed_ports": [22, 3389, 8080],
+		"session_mode": "auto",
+		"sessions": 6,
+		"mappings": [
+			{"local_host": "127.0.0.1", "local_port": 13389, "remote_host": "127.0.0.1", "remote_port": 3389},
+			{"range": "9000-9002:8000-8002"}
+		]
+	}`
+	req = authReq(http.MethodPut, "/api/config", bytes.NewBufferString(payload))
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/config = %d, body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 3. GET /api/config verifies persistence
+	req = authReq(http.MethodGet, "/api/config", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/config = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var gotCfg configPayload
+	if err := json.Unmarshal(rec.Body.Bytes(), &gotCfg); err != nil {
+		t.Fatalf("decode config: %v", err)
+	}
+	if gotCfg.Hostname != "studio-mac" || !gotCfg.AllowLAN || len(gotCfg.Mappings) != 2 || gotCfg.Sessions != 6 {
+		t.Fatalf("unexpected persisted config: %+v", gotCfg)
+	}
+
+	// 4. GET /api/logs includes recent logging entries
+	logging.Infof("dashboard test log marker")
+	req = authReq(http.MethodGet, "/api/logs", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/logs = %d", rec.Code)
+	}
+	if !bytes.Contains(rec.Body.Bytes(), []byte("dashboard test log marker")) {
+		t.Fatalf("expected log marker in /api/logs response: %s", rec.Body.String())
+	}
+
+	// 5. GET /api/tunnels returns empty list cleanly
+	req = authReq(http.MethodGet, "/api/tunnels", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/tunnels = %d", rec.Code)
+	}
+
+	// 6. POST /api/tunnels/{id}/restart returns 404 for unknown tunnel
+	req = authReq(http.MethodPost, "/api/tunnels/tun-missing/restart", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("POST /api/tunnels/tun-missing/restart = %d, want 404", rec.Code)
+	}
+
+	// 7. Telemetry snapshot returns safe zero values before peer/tunnel attachment
+	sink := &tunnelTelemetrySink{}
+	snap := sink.snapshot()
+	if snap.ActiveSessions != 0 || snap.ActiveStreams != 0 || snap.BytesSent != 0 || snap.BytesReceived != 0 {
+		t.Fatalf("unexpected non-zero empty telemetry snapshot: %+v", snap)
+	}
+}
+
+func TestDashboardServerTokenAuthAndPNA(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if _, err := auth.LoadOrInitConfigFile(cfgPath); err != nil {
+		t.Fatalf("init config: %v", err)
+	}
+
+	srv := &dashboardServer{
+		configPath: cfgPath,
+		token:      "secret-token-123",
+		startedAt:  time.Now(),
+		tunnels:    make(map[string]*managedTunnel),
+		qr:         qrLoginState{Status: "idle"},
+	}
+	mux := http.NewServeMux()
+	srv.registerRoutes(mux)
+	handler := srv.withMiddleware(mux)
+
+	// Missing token -> 401
+	req := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/status without token = %d, want 401", rec.Code)
+	}
+
+	// Wrong token -> 401
+	req = httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	req.Header.Set("Authorization", "Bearer wrong")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/status with wrong token = %d, want 401", rec.Code)
+	}
+
+	// Valid Bearer token -> 200
+	req = httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	req.Header.Set("Authorization", "Bearer secret-token-123")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/status with valid token = %d, want 200", rec.Code)
+	}
+
+	// Preflight OPTIONS with Private-Network request header succeeds without auth
+	req = httptest.NewRequest(http.MethodOptions, "/api/status", nil)
+	req.Header.Set("Access-Control-Request-Private-Network", "true")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("OPTIONS /api/status = %d, want 204", rec.Code)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Private-Network"); got != "true" {
+		t.Fatalf("Access-Control-Allow-Private-Network = %q, want true", got)
+	}
+
+	// Query token is accepted only on /api/logs/stream, not on /api/status
+	req = httptest.NewRequest(http.MethodGet, "/api/status?token=secret-token-123", nil)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/status?token=... = %d, want 401", rec.Code)
+	}
+
+	// Fail-closed: empty server token never permits access
+	emptySrv := &dashboardServer{
+		configPath: cfgPath,
+		startedAt:  time.Now(),
+		tunnels:    make(map[string]*managedTunnel),
+	}
+	emptyMux := http.NewServeMux()
+	emptySrv.registerRoutes(emptyMux)
+	req = httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	rec = httptest.NewRecorder()
+	emptySrv.withMiddleware(emptyMux).ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/status on empty-token server = %d, want 401", rec.Code)
+	}
+
+	// Auto-generation produces a high-entropy random token when unset
+	tok1, gen1, err := resolveDashboardToken("", "")
+	if err != nil || !gen1 || len(tok1) < 32 {
+		t.Fatalf("resolveDashboardToken empty = (%q, %v, %v)", tok1, gen1, err)
+	}
+	tok2, gen2, err := resolveDashboardToken("", "")
+	if err != nil || !gen2 || tok1 == tok2 {
+		t.Fatalf("expected distinct random tokens, got %q and %q", tok1, tok2)
+	}
+	tokExplicit, genExplicit, err := resolveDashboardToken("my-token", "")
+	if err != nil || genExplicit || tokExplicit != "my-token" {
+		t.Fatalf("resolveDashboardToken explicit = (%q, %v, %v)", tokExplicit, genExplicit, err)
+	}
+
+	// Default config has API disabled and starts no listener.
+	disabledCfg := &auth.Config{}
+	srvNil, cleanup, err := startControlAPIIfEnabled(cfgPath, disabledCfg)
+	if err != nil || srvNil != nil {
+		t.Fatalf("expected disabled API to return nil server, got srv=%v err=%v", srvNil, err)
+	}
+	cleanup()
+
+	// Enabled config with empty token generates one, persists it to config.json, and reuses it.
+	persistPath := filepath.Join(t.TempDir(), "config.json")
+	persistCfg, err := auth.LoadOrInitConfigFile(persistPath)
+	if err != nil {
+		t.Fatalf("init persist config: %v", err)
+	}
+	persistCfg.API = auth.APIConfig{
+		Enabled: true,
+		Listen:  "127.0.0.1:0",
+	}
+	srv1, cleanup1, err := startControlAPIIfEnabled(persistPath, persistCfg)
+	if err != nil {
+		t.Fatalf("startControlAPIIfEnabled first start: %v", err)
+	}
+	firstToken := srv1.token
+	cleanup1()
+	if len(firstToken) < 32 {
+		t.Fatalf("expected persisted random token >= 32 chars, got %q", firstToken)
+	}
+
+	reloaded, err := auth.LoadConfigFile(persistPath)
+	if err != nil {
+		t.Fatalf("reload persisted config: %v", err)
+	}
+	if reloaded.API.Token != firstToken {
+		t.Fatalf("persisted api.token = %q, want %q", reloaded.API.Token, firstToken)
+	}
+}

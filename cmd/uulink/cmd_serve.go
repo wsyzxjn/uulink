@@ -50,8 +50,20 @@ policy flags.`,
 				return err
 			}
 			client := api.NewClient(cfg)
-			return recoverTunnel(func(ctx context.Context) error {
-				return doServe(ctx, client, cfg, rules, g.configPath, opts.roomFile, policy, sessions.target)
+			hostname, _ := cfg.EffectiveHostname()
+			meta := managedTunnel{
+				Kind:      "serve",
+				Label:     "被控服务 · " + hostname,
+				DeviceID:  cfg.DeviceID,
+				Transport: "auto",
+				Sessions:  sessions.target,
+				Rules:     rules,
+				AllowLAN:  policy.AllowLAN,
+			}
+			return runWithControlAPI(g, cfg, meta, func(ctx context.Context, onEvent func(string, error), _ func(string, string)) error {
+				return recoverTunnelContext(ctx, onEvent, func(runCtx context.Context) error {
+					return doServe(runCtx, client, cfg, rules, g.configPath, opts.roomFile, policy, sessions.target)
+				})
 			})
 		},
 	}

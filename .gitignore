@@ -32,6 +32,8 @@ Thumbs.db
 
 # Build
 /dist/
+/web/dist/
+/web/node_modules/
 *.zip
 *.tar.gz
 

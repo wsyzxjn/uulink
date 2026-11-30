@@ -1290,6 +1290,49 @@ func (p *Peer) SelectedPairMode() string {
 	return candidatePairMode(pair)
 }
 
+// ConnectionStats summarizes the active ICE candidate pair and transport telemetry.
+type ConnectionStats struct {
+	State         string  `json:"state,omitempty"`
+	Mode          string  `json:"mode,omitempty"`
+	RTTMs         float64 `json:"rtt_ms,omitempty"`
+	BytesSent     uint64  `json:"bytes_sent,omitempty"`
+	BytesReceived uint64  `json:"bytes_received,omitempty"`
+	LocalAddr     string  `json:"local_addr,omitempty"`
+	RemoteAddr    string  `json:"remote_addr,omitempty"`
+}
+
+// ConnectionStats reads a non-blocking snapshot of the active ICE pair telemetry.
+func (p *Peer) ConnectionStats() ConnectionStats {
+	p.mu.Lock()
+	pc := p.pc
+	pair := p.selectedPair
+	p.mu.Unlock()
+	if pc == nil {
+		return ConnectionStats{}
+	}
+	state := pc.ConnectionState()
+	out := ConnectionStats{
+		State: state.String(),
+	}
+	if pair == nil || pair.Local == nil || pair.Remote == nil {
+		return out
+	}
+	out.Mode = candidatePairMode(pair)
+	out.LocalAddr = fmt.Sprintf("%s:%d/%s", pair.Local.Address, pair.Local.Port, pair.Local.Typ)
+	out.RemoteAddr = fmt.Sprintf("%s:%d/%s", pair.Remote.Address, pair.Remote.Port, pair.Remote.Typ)
+	if state == webrtc.PeerConnectionStateClosed || state == webrtc.PeerConnectionStateFailed {
+		return out
+	}
+	if stats, ok := pc.GetStats().GetICECandidatePairStats(pair); ok {
+		if stats.CurrentRoundTripTime > 0 {
+			out.RTTMs = stats.CurrentRoundTripTime * 1000
+		}
+		out.BytesSent = stats.BytesSent
+		out.BytesReceived = stats.BytesReceived
+	}
+	return out
+}
+
 // ValidateTransportMode refuses to start the data plane when relay was
 // required but the selected ICE pair is not relayed.
 func (p *Peer) ValidateTransportMode() error {

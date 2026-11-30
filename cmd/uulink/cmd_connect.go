@@ -90,10 +90,22 @@ func runConnect(g *globalOptions, opts *connectOptions) error {
 			p2pTimeout:     opts.ctrl.p2pTimeout,
 			targetSessions: sessions.target,
 		}
-		return runWithRelayFallback(transportMode, opts.ctrl.p2pTimeout, func(ctx context.Context, mode peer.TransportMode, ready func()) error {
-			remoteOptions.transportMode = mode
-			remoteOptions.onReady = ready
-			return runRemoteConfigController(ctx, client, cfg, policy, remoteOptions)
+		meta := managedTunnel{
+			Kind:         "connect",
+			Label:        "远程配置 · " + opts.configURL,
+			ConfigURL:    opts.configURL,
+			Transport:    string(transportMode),
+			Sessions:     sessions.target,
+			AllowLAN:     policy.AllowLAN,
+			LanDiscovery: opts.ctrl.lanDiscovery,
+			LanMotd:      opts.ctrl.lanMotd,
+		}
+		return runWithControlAPI(g, cfg, meta, func(ctx context.Context, onEvent func(string, error), _ func(string, string)) error {
+			return runWithRelayFallbackContext(ctx, transportMode, opts.ctrl.p2pTimeout, onEvent, func(runCtx context.Context, mode peer.TransportMode, ready func()) error {
+				remoteOptions.transportMode = mode
+				remoteOptions.onReady = ready
+				return runRemoteConfigController(runCtx, client, cfg, policy, remoteOptions)
+			})
 		})
 	}
 
@@ -119,9 +131,22 @@ func runConnect(g *globalOptions, opts *connectOptions) error {
 		configPath:      g.configPath,
 		p2pTimeout:      opts.ctrl.p2pTimeout,
 	}
-	return runWithRelayFallback(transportMode, opts.ctrl.p2pTimeout, func(ctx context.Context, mode peer.TransportMode, ready func()) error {
-		controller.transportMode = mode
-		controller.onReady = ready
-		return runController(ctx, client, cfg, policy, controller)
+	meta := managedTunnel{
+		Kind:         "connect",
+		Label:        "设备隧道 · " + targetDevID,
+		DeviceID:     targetDevID,
+		Transport:    string(transportMode),
+		Sessions:     sessions.target,
+		Rules:        rules,
+		AllowLAN:     policy.AllowLAN,
+		LanDiscovery: opts.ctrl.lanDiscovery,
+		LanMotd:      opts.ctrl.lanMotd,
+	}
+	return runWithControlAPI(g, cfg, meta, func(ctx context.Context, onEvent func(string, error), _ func(string, string)) error {
+		return runWithRelayFallbackContext(ctx, transportMode, opts.ctrl.p2pTimeout, onEvent, func(runCtx context.Context, mode peer.TransportMode, ready func()) error {
+			controller.transportMode = mode
+			controller.onReady = ready
+			return runController(runCtx, client, cfg, policy, controller)
+		})
 	})
 }
