@@ -143,20 +143,25 @@ func recoverTunnel(run func(ctx context.Context) error) error {
 		<-ctx.Done()
 		stop()
 	}()
-	return recoverTunnelContext(ctx, nil, run)
+	return recoverTunnelContext(ctx, nil, func(ctx context.Context, _ func()) error { return run(ctx) })
 }
 
-func recoverTunnelContext(ctx context.Context, onEvent func(status string, err error), run func(ctx context.Context) error) error {
+func recoverTunnelContext(ctx context.Context, onEvent func(status string, err error), run func(context.Context, func()) error) error {
+	ready := func() {
+		if onEvent != nil {
+			onEvent("running", nil)
+		}
+	}
 	for attempt := 0; ; attempt++ {
 		if onEvent != nil {
 			if attempt == 0 {
-				onEvent("running", nil)
+				onEvent("starting", nil)
 			} else {
 				onEvent("reconnecting", nil)
 			}
 		}
 		start := time.Now()
-		err := run(ctx)
+		err := run(ctx, ready)
 		if err == nil || ctx.Err() != nil {
 			if onEvent != nil {
 				onEvent("stopped", nil)
@@ -210,11 +215,11 @@ func runWithRelayFallback(initial peer.TransportMode, p2pTimeout time.Duration, 
 
 func runWithRelayFallbackContext(ctx context.Context, initial peer.TransportMode, p2pTimeout time.Duration, onEvent func(status string, err error), run func(ctx context.Context, mode peer.TransportMode, ready func()) error) error {
 	fallback := &relayFallback{initial: initial, mode: initial, p2pTimeout: p2pTimeout}
-	return recoverTunnelContext(ctx, onEvent, func(ctx context.Context) error {
+	return recoverTunnelContext(ctx, onEvent, func(ctx context.Context, ready func()) error {
 		var readyAt atomic.Int64
 		err := run(ctx, fallback.mode, func() {
-			if readyAt.CompareAndSwap(0, time.Now().UnixNano()) && onEvent != nil {
-				onEvent("running", nil)
+			if readyAt.CompareAndSwap(0, time.Now().UnixNano()) {
+				ready()
 			}
 		})
 		// A clean exit, a shutdown or a permanent error ends recoverTunnel, so
@@ -304,17 +309,19 @@ func monitorSession(set *sessionSet, rt *sessionRuntime) {
 
 // maintainSession repairs one slot without closing the other sessions or
 // moving interrupted TCP streams to a replacement transport.
-func (s *sessionSet) maintainSession(rt *sessionRuntime, start func(context.Context) (*sessionRuntime, error)) {
+func (s *sessionSet) maintainSession(rt *sessionRuntime, start func(context.Context) (*sessionRuntime, error), onPermanent func(error)) {
 	if !s.begin() {
 		return
 	}
 	go func() {
 		defer s.jobs.Done()
 		err := reconcileLoop(s.ctx, func(ctx context.Context) error {
-			select {
-			case <-rt.done:
-			default:
-				return nil
+			if rt != nil {
+				select {
+				case <-rt.done:
+				default:
+					return nil
+				}
 			}
 			replacement, err := start(ctx)
 			if err != nil {
@@ -325,7 +332,7 @@ func (s *sessionSet) maintainSession(rt *sessionRuntime, start func(context.Cont
 			return nil
 		})
 		if err != nil {
-			s.fail(err)
+			onPermanent(err)
 		}
 	}()
 }

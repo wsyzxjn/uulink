@@ -492,6 +492,10 @@ After a P2P attempt times out, reconnects require a TURN relay. This is not perm
 
 Pooled relay sessions are monitored independently: a failed session is removed, its affected TCP streams are closed, and the pool requests a replacement while healthy sessions continue serving new streams. An interrupted TCP stream cannot be moved transparently to another transport, so the application must retry that transfer.
 
+When joining multiple explicit shares, the first ready share starts forwarding. Each slot retries transient join failures with its own backoff. A permanently rejected share stops retrying and the other shares keep serving. If all shares are permanently rejected, the controller reports the error.
+
+The dashboard's session details and `GET /api/tunnels` expose the selected ICE path, stream count, SCTP RTT and congestion window for each live session.
+
 ## Known Issues
 
 - **The controlling side must be logged in.** A share join performed with an

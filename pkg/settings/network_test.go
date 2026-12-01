@@ -7,11 +7,12 @@ func TestNetworkOverridesAndLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(n.STUNServers) != 0 || n.SessionLimit != 24 || n.ConnectTimeoutSeconds != 7 || n.SCTPReceiveBufferBytes != 4<<20 {
+	if len(n.STUNServers) != 0 || n.SessionLimit != 24 || n.ConnectTimeoutSeconds != 7 || n.SCTPReceiveBufferBytes != 4<<20 || n.SCTPCwndCAStepBytes != 32<<10 {
 		t.Fatalf("unexpected settings: %+v", n)
 	}
 	for _, input := range []Network{
 		{SessionLimit: HardSessionLimit + 1},
+		{SCTPCwndCAStepBytes: -1}, {SCTPCwndCAStepBytes: (16 << 20) + 1},
 		{STUNServers: []string{"https://example.com"}},
 		{STUNServers: []string{"turn:example.com:3478"}}, {STUNServers: []string{"stun:"}},
 	} {

@@ -13,6 +13,20 @@ import (
 	"github.com/wsyzxjn/uulink/pkg/logging"
 )
 
+func TestPrimaryShareCanBeCopiedBeforeForwarding(t *testing.T) {
+	server := &dashboardServer{tunnels: make(map[string]*managedTunnel)}
+	onEvent, onShareReady := server.registerPrimaryTunnel(managedTunnel{Kind: "share_serve"}, nil, nil)
+	onShareReady("share", "code")
+	entry := server.tunnels["primary"]
+	if entry.ShareID != "share" || entry.ShareCode != "code" || entry.Status != "starting" {
+		t.Fatalf("published share status=%q id=%q code=%q", entry.Status, entry.ShareID, entry.ShareCode)
+	}
+	onEvent("running", nil)
+	if entry.Status != "running" {
+		t.Fatalf("forwarding ready status=%q", entry.Status)
+	}
+}
+
 func TestDashboardServerAPI(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	if _, err := auth.LoadOrInitConfigFile(cfgPath); err != nil {

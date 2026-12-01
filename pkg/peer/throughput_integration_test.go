@@ -4,9 +4,12 @@ package peer
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -86,7 +89,95 @@ func BenchmarkLoopbackTunnel(b *testing.B) {
 	}
 }
 
+func BenchmarkLoopbackShortConnection(b *testing.B) {
+	addr := loopbackTunnel(b)
+	payload := bytes.Repeat([]byte("x"), 1024)
+	echo := make([]byte, len(payload))
+	shortEcho := func() {
+		conn, err := net.DialTimeout("tcp", addr, time.Second)
+		if err != nil {
+			b.Fatal(err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := conn.Write(payload); err != nil {
+			b.Fatal(err)
+		}
+		if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := io.ReadFull(conn, echo); err != nil || !bytes.Equal(payload, echo) {
+			b.Fatalf("incorrect echo: %v", err)
+		}
+		if _, err := conn.Read(echo[:1]); err != io.EOF {
+			b.Fatalf("expected EOF after echo, got %v", err)
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		shortEcho()
+	}
+}
+
+func BenchmarkDownlink(b *testing.B) {
+	network := settings.Defaults()
+	network.UDPBufferBytes = 16 << 20
+	network.SCTPReceiveBufferBytes = 16 << 20
+	network.SCTPMinCwndBytes = 512 << 10
+	if value := os.Getenv("UULINK_BENCH_CA_STEP_BYTES"); value != "" {
+		step, err := strconv.Atoi(value)
+		if err != nil {
+			b.Fatal(err)
+		}
+		network.SCTPCwndCAStepBytes = step
+	}
+	network, err := network.Resolve()
+	if err != nil {
+		b.Fatal(err)
+	}
+	payload := make([]byte, 8<<20)
+	for index := range payload {
+		payload[index] = byte(index*31 + index/251)
+	}
+	expected := sha256.Sum256(payload)
+	addr := loopbackTunnelTo(b, network, func(conn net.Conn) {
+		var request [1]byte
+		if _, err := io.ReadFull(conn, request[:]); err == nil {
+			_, _ = conn.Write(payload)
+		}
+	})
+	b.SetBytes(int64(len(payload)))
+	b.ResetTimer()
+	for range b.N {
+		conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+		if err != nil {
+			b.Fatal(err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(90 * time.Second))
+		if _, err = conn.Write([]byte{1}); err != nil {
+			conn.Close()
+			b.Fatal(err)
+		}
+		digest := sha256.New()
+		size, err := io.Copy(digest, conn)
+		conn.Close()
+		if err != nil || size != int64(len(payload)) || !bytes.Equal(digest.Sum(nil), expected[:]) {
+			b.Fatalf("downlink body: %d bytes, digest %x, err %v", size, digest.Sum(nil), err)
+		}
+	}
+}
+
 func loopbackTunnel(t testing.TB) string {
+	t.Helper()
+	return loopbackTunnelTo(t, settings.Defaults(), func(conn net.Conn) {
+		_, _ = io.Copy(conn, conn)
+	})
+}
+
+func loopbackTunnelTo(t testing.TB, network settings.Network, serve func(net.Conn)) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -101,11 +192,10 @@ func loopbackTunnel(t testing.TB) string {
 			}
 			go func() {
 				defer conn.Close()
-				_, _ = io.Copy(conn, conn)
+				serve(conn)
 			}()
 		}
 	}()
-	network := settings.Defaults()
 	a, z := localPeerPair(t, network)
 	rule := tunnel.Rule{ID: "1", TargetHost: "127.0.0.1", TargetPort: ln.Addr().(*net.TCPAddr).Port}
 	tunA, err := tunnel.NewTunnelWithSettings([]tunnel.Rule{rule}, tunnel.NewSessionPool(1, nil), network)
@@ -128,6 +218,46 @@ func loopbackTunnel(t testing.TB) string {
 		t.Fatal(err)
 	}
 	return addr.String()
+}
+
+func TestHalfClosedTunnelKeepsTransferringUntilIdle(t *testing.T) {
+	network := settings.Defaults()
+	network.HalfCloseTimeoutSeconds = 1
+	payload := []byte("response")
+	release := make(chan struct{})
+	defer close(release)
+	addr := loopbackTunnelTo(t, network, func(conn net.Conn) {
+		if _, err := io.Copy(io.Discard, conn); err != nil {
+			return
+		}
+		for index := range payload {
+			if index > 0 {
+				time.Sleep(200 * time.Millisecond)
+			}
+			if _, err := conn.Write(payload[index : index+1]); err != nil {
+				return
+			}
+		}
+		<-release
+	})
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(6 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, got); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("response after half-close = %q, err = %v", got, err)
+	}
+	if _, err := conn.Read(got[:1]); err != io.EOF {
+		t.Fatalf("idle half-closed connection: expected EOF, got %v", err)
+	}
 }
 
 func localPeerPair(t testing.TB, network settings.Network) (*Peer, *Peer) {

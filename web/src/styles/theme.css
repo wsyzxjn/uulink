@@ -712,6 +712,7 @@
 .overview-panel {
   display: flex;
   flex-direction: column;
+  min-width: 0;
 }
 
 /* Flat divided tunnel items inside the white panel (no nested card cages) */
@@ -784,6 +785,18 @@
   flex-wrap: wrap;
   gap: 8px;
   margin-top: 10px;
+}
+
+.tunnel-session-details {
+  min-width: 0;
+  margin-top: 10px;
+  font-size: 13px;
+}
+
+.tunnel-session-details summary {
+  width: fit-content;
+  color: var(--uu-text-secondary);
+  cursor: pointer;
 }
 
 .endpoint-chip {
@@ -1815,6 +1828,19 @@
 
   .uu-backend-switcher-host {
     display: none;
+  }
+
+  .uu-topbar-actions,
+  .uu-backend-switcher {
+    min-width: 0;
+    flex-shrink: 1;
+  }
+
+  .uu-backend-switcher-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .backend-row {

@@ -253,6 +253,7 @@ export const DEMO_CONFIG: ConfigPayload = {
     udp_buffer_bytes: 4194304,
     sctp_receive_buffer_bytes: 4194304,
     sctp_min_cwnd_bytes: 131072,
+    sctp_cwnd_ca_step_bytes: 32768,
     sctp_rto_max_ms: 1500,
     session_limit: 16,
   },

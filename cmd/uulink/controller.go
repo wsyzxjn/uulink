@@ -58,6 +58,13 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	started := time.Now()
+	stageStarted := started
+	recordStage := func(stage string) {
+		now := time.Now()
+		logging.Infof("[startup] stage=%s duration_ms=%d total_ms=%d", stage, now.Sub(stageStarted).Milliseconds(), now.Sub(started).Milliseconds())
+		stageStarted = now
+	}
 	transportTimeout := time.Duration(cfg.Network.TransportTimeoutSeconds) * time.Second
 	targetDevID := options.deviceID
 	rules := options.rules
@@ -161,6 +168,7 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 			return fmt.Errorf("join room: %w", err)
 		}
 	}
+	recordStage("room_join")
 	logging.Debugf("signaling server=%s gateways=%d", room.SignalingServer, len(room.SignalingList))
 	if err := ctx.Err(); err != nil {
 		return nil
@@ -173,6 +181,7 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 		return fmt.Errorf("signaling connect: %w", err)
 	}
 	defer sig.Close()
+	recordStage("signaling")
 	if err := ctx.Err(); err != nil {
 		return nil
 	}
@@ -218,6 +227,7 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 		return fmt.Errorf("control handshake: %w", err)
 	}
 	defer p.Close()
+	recordStage("control_handshake")
 
 	// Step 6: start the local listener once the control channel is ready.
 	// A relayed session is rate limited per TURN allocation, so the pool asks
@@ -225,7 +235,6 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 	// negotiator has to be in place before the peer reports its mode.
 	negotiator := newExpandNegotiator()
 	expandSet := newSessionSet(ctx)
-	expandSet.transportTimeout = transportTimeout
 	defer expandSet.closeAll()
 	recoveryConfig := *cfg
 	var pool *tunnel.SessionPool
@@ -325,6 +334,7 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 	}
 	readyTimeout := time.After(transportTimeout)
 	transportReady := func() {
+		recordStage("forwarding_ready")
 		logging.Infof("transport connection ready (mode=%s)", p.SelectedPairMode())
 		if options.onReady != nil {
 			options.onReady()

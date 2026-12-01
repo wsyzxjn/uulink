@@ -16,7 +16,7 @@ import (
 	"github.com/wsyzxjn/uulink/pkg/tunnel"
 )
 
-func doServe(ctx context.Context, client *api.Client, cfg *auth.Config, rules []tunnel.Rule, configPath, roomFile string, policy tunnel.SecurityPolicy, targetSessions int) error {
+func doServe(ctx context.Context, client *api.Client, cfg *auth.Config, rules []tunnel.Rule, configPath, roomFile string, policy tunnel.SecurityPolicy, targetSessions int, onReady func()) error {
 	hostname, err := cfg.EffectiveHostname()
 	if err != nil {
 		return fmt.Errorf("resolve hostname: %w", err)
@@ -42,7 +42,7 @@ func doServe(ctx context.Context, client *api.Client, cfg *auth.Config, rules []
 	if err != nil {
 		return fmt.Errorf("create room: %w", err)
 	}
-	return serveRoom(ctx, client, cfg, rules, room, roomFile, nil, guestShareOptions{}, policy, targetSessions)
+	return serveRoom(ctx, client, cfg, rules, room, roomFile, nil, guestShareOptions{}, policy, targetSessions, onReady)
 }
 
 type guestShareOptions struct {
@@ -59,7 +59,7 @@ type guestShareOptions struct {
 	OnShareReady func(connectID, connectCode string)
 }
 
-func doGuestServe(ctx context.Context, client *api.Client, cfg *auth.Config, rules []tunnel.Rule, roomFile string, shareOptions guestShareOptions, policy tunnel.SecurityPolicy, targetSessions int) error {
+func doGuestServe(ctx context.Context, client *api.Client, cfg *auth.Config, rules []tunnel.Rule, roomFile string, shareOptions guestShareOptions, policy tunnel.SecurityPolicy, targetSessions int, onReady func()) error {
 	session, err := client.CreateGuestContext(ctx)
 	if err != nil {
 		return fmt.Errorf("create guest: %w", err)
@@ -68,10 +68,10 @@ func doGuestServe(ctx context.Context, client *api.Client, cfg *auth.Config, rul
 	if err != nil {
 		return fmt.Errorf("create guest room: %w", err)
 	}
-	return serveRoom(ctx, client, cfg, rules, room, roomFile, session, shareOptions, policy, targetSessions)
+	return serveRoom(ctx, client, cfg, rules, room, roomFile, session, shareOptions, policy, targetSessions, onReady)
 }
 
-func doUnboundGuestServe(ctx context.Context, client *api.Client, cfg *auth.Config, rules []tunnel.Rule, roomFile string, shareOptions guestShareOptions, policy tunnel.SecurityPolicy, targetSessions int) error {
+func doUnboundGuestServe(ctx context.Context, client *api.Client, cfg *auth.Config, rules []tunnel.Rule, roomFile string, shareOptions guestShareOptions, policy tunnel.SecurityPolicy, targetSessions int, onReady func()) error {
 	hostname, err := cfg.EffectiveHostname()
 	if err != nil {
 		return fmt.Errorf("resolve hostname: %w", err)
@@ -96,10 +96,10 @@ func doUnboundGuestServe(ctx context.Context, client *api.Client, cfg *auth.Conf
 	if err != nil {
 		return fmt.Errorf("create guest room: %w", err)
 	}
-	return serveRoom(ctx, client, cfg, rules, room, roomFile, session, shareOptions, policy, targetSessions)
+	return serveRoom(ctx, client, cfg, rules, room, roomFile, session, shareOptions, policy, targetSessions, onReady)
 }
 
-func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules []tunnel.Rule, room *api.RoomConnectionInfo, roomFile string, guestSession *api.GuestSession, shareOptions guestShareOptions, policy tunnel.SecurityPolicy, targetSessions int) error {
+func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules []tunnel.Rule, room *api.RoomConnectionInfo, roomFile string, guestSession *api.GuestSession, shareOptions guestShareOptions, policy tunnel.SecurityPolicy, targetSessions int, onReady func()) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -281,15 +281,6 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 	}
 	defer p.Close()
 
-	if room.ReportURL != "" && room.ReportToken != "" {
-		if _, err := client.ReportIPContext(ctx, room); err != nil {
-			logging.Debugf("report relay IP: %v", err)
-		}
-		if _, err := client.ReportEchoServersContext(ctx, room); err != nil {
-			logging.Debugf("report relay echo servers: %v", err)
-		}
-	}
-
 	// The controller drives pool growth: it is the side that can tell whether
 	// the connection landed on a relay. Each extra session needs a room of its
 	// own, which this side mints on request.
@@ -309,6 +300,7 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 	p.OnControlMessage(serveExpand)
 	runErr := make(chan error, 1)
 	monitorPrimary(expandSet.ctx, p, runErr)
+	ready := make(chan struct{})
 	p.OnControlOpen(func() {
 		if len(rules) > 0 {
 			if err := tun.Start(); err != nil {
@@ -323,12 +315,35 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 			logging.Infof("inbound port mapping active (no reverse mappings configured)")
 		}
 		logSecurityPolicy(policy)
+		close(ready)
 	})
 	defer tun.Stop()
+
+	if room.ReportURL != "" && room.ReportToken != "" {
+		reportCtx, cancelReports := context.WithCancel(ctx)
+		var reports sync.WaitGroup
+		reports.Go(func() {
+			started := time.Now()
+			if _, err := client.ReportIPContext(reportCtx, room); err != nil {
+				logging.Debugf("report relay IP: %v", err)
+			}
+			if _, err := client.ReportEchoServersContext(reportCtx, room); err != nil {
+				logging.Debugf("report relay echo servers: %v", err)
+			}
+			logging.Infof("[startup] stage=relay_reports duration_ms=%d", time.Since(started).Milliseconds())
+		})
+		defer func() {
+			cancelReports()
+			reports.Wait()
+		}()
+	}
 
 	nsDisc := sig.NamespaceDisconnected()
 	for {
 		select {
+		case <-ready:
+			ready = nil
+			onReady()
 		case <-ctx.Done():
 			logging.Infof("interrupted, shutting down")
 			return nil

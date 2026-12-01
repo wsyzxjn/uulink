@@ -82,6 +82,7 @@ resolved network defaults explicit in the saved file.
 | `udp_buffer_bytes` | 4194304 | 1–67108864 |
 | `sctp_receive_buffer_bytes` | 4194304 | 1–67108864 |
 | `sctp_min_cwnd_bytes` | 131072 | 1–16777216 |
+| `sctp_cwnd_ca_step_bytes` | 32768 | 1–16777216 |
 | `sctp_rto_max_ms` | 1500 | 1–60000 |
 | `session_limit` | 16 | 1–64 total sessions, including the primary |
 
@@ -93,6 +94,8 @@ WebSocket handshake, initial gateway packet and namespace connection.
 connections. OS socket buffer sizes remain subject to the OS's own limits.
 
 Each TCP connection has a reliable, ordered WebRTC data channel. Pion blocks writes when the shared SCTP send queue is full.
+`sctp_cwnd_ca_step_bytes` controls how far the local sender increases its window
+in congestion avoidance. For a download, change it on the endpoint sending the body.
 
 `stun_servers` controls STUN discovery on the serving peer:
 
@@ -132,6 +135,32 @@ hides them. Pion's `PION_LOG_<LEVEL>=<scope,...|all>` variables still override
 each scope, for example `PION_LOG_DEBUG=ice,turnc` to trace candidate checks and
 TURN refreshes. The periodic `connection status` line reports the selected
 candidate pair, including the relay address, RTT and byte counts.
+Once SCTP is established, the same line reports the sender's congestion window
+(`sctp_cwnd`), remaining credit from the peer's receive window (`sctp_rwnd`),
+smoothed SCTP RTT (`sctp_srtt`) and buffered user data (`sctp_buffered`).
+The control API exposes `sctp.congestion_window_bytes`, `sctp.receiver_window_bytes`,
+`sctp.smoothed_rtt_ms` and `sctp.buffered_amount_bytes` in `GET /api/tunnels`
+for a tunnel with primary peer telemetry. The buffered count includes pending
+and in-flight data. During a transfer, sample this endpoint
+once per second and use the changes in `bytes_sent` and `bytes_received` for
+forwarded application throughput. Each session also records its own SCTP values
+in the periodic connection log. The `session_stats` array lists each session's ID,
+selected ICE endpoints, active stream count, SCTP windows, RTT and ICE byte counters.
+Peer counters include transport overhead. The tunnel-level byte counters measure
+forwarded application data. Manual multi-share pools also expose this array.
+
+A tunnel reports `running` once its data channel and configured listeners are
+ready. A share code can already be available while the tunnel is `starting`.
+The controller logs the duration and cumulative time in milliseconds for
+`room_join`, `signaling`, `control_handshake` and `forwarding_ready`. The first
+application response can be timed by sending a request through the listener.
+The served endpoint sends its IP and echo-server reports in the background
+and logs their combined duration as `relay_reports`.
+Both peers emit an additional `[startup]` line when their control channel opens.
+`ice_selected_ms` measures from local peer connection setup to the first selected
+ICE pair. `dtls_ready_ms` is the subsequent interval until DTLS connects, and
+`control_open_ms` is the remaining interval until the control data channel opens.
+`transport_total_ms` measures all three intervals with the same clock.
 
 To allow a target above 16 sessions, set `network.session_limit` on both ends,
 then choose a target with `sessions`/`-sessions`. Increasing the limit alone does
@@ -150,10 +179,11 @@ Both tunnel endpoints must run a uulink version that supports the native
 data-channel protocol. The controller opens one `control` channel for session
 management. Either peer can open a reliable, ordered `tcp` channel for a new
 connection. Its first text message contains the target as `host:port`. The
-receiver validates the target against its local policy, dials it and replies
-`ok`. A rejected or failed dial closes that channel. Each binary message then
+receiver validates the target against its local policy and dials it.
+A rejected or failed dial closes that channel. Each binary message then
 carries TCP bytes, with an empty binary message marking EOF in that direction.
-The other direction can continue until its own EOF or the half-close timeout.
+The other direction can continue until its own EOF. After a half-close,
+`half_close_timeout_seconds` counts idle time since the last forwarded data.
 
 Resource guards (response size limits, queue bounds and the maximum supported
 session count) remain bounded. TCP forwarding is still TCP-only. Minecraft LAN

@@ -405,9 +405,41 @@ export function OverviewView({
                           累计 {formatBytes((tunnel.bytes_sent || 0) + (tunnel.bytes_received || 0))}
                         </span>
                         <span>
-                          会话 {tunnel.active_sessions || 1}/{tunnel.sessions}
+                          会话 {tunnel.active_sessions ?? '—'}/{tunnel.sessions}
                         </span>
                       </div>
+                    )}
+
+                    {isActive && !!tunnel.session_stats?.length && (
+                      <details className="tunnel-session-details">
+                        <summary>会话明细</summary>
+                        <div className="table-scroll">
+                          <table className="data-table" aria-label="各会话的传输状态">
+                            <thead>
+                              <tr>
+                                <th scope="col">会话</th>
+                                <th scope="col">选中路径（本地 → 对端）</th>
+                                <th scope="col">活跃流</th>
+                                <th scope="col">SCTP RTT</th>
+                                <th scope="col">发送窗口</th>
+                                <th scope="col">ICE 收 / 发</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {tunnel.session_stats.map((session) => (
+                                <tr key={session.id}>
+                                  <th scope="row">{session.id}</th>
+                                  <td>{session.local_addr ?? '—'} → {session.remote_addr ?? '—'}</td>
+                                  <td>{session.active_streams}</td>
+                                  <td>{formatRTT(session.sctp?.smoothed_rtt_ms) || '—'}</td>
+                                  <td>{session.sctp ? formatBytes(session.sctp.congestion_window_bytes) : '—'}</td>
+                                  <td>{formatBytes(session.bytes_received ?? 0)} / {formatBytes(session.bytes_sent ?? 0)}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </details>
                     )}
 
                     <div className="tunnel-routes">

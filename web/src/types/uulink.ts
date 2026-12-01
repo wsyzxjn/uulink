@@ -35,6 +35,7 @@ export interface NetworkSettings {
   udp_buffer_bytes?: number;
   sctp_receive_buffer_bytes?: number;
   sctp_min_cwnd_bytes?: number;
+  sctp_cwnd_ca_step_bytes?: number;
   sctp_rto_max_ms?: number;
   session_limit?: number;
 }
@@ -112,6 +113,23 @@ export interface ConfigPayload {
 export type TunnelKind = 'serve' | 'connect' | 'share_serve' | 'share_join';
 export type TunnelStatus = 'starting' | 'running' | 'reconnecting' | 'stopped' | 'error';
 
+interface SCTPStats {
+  congestion_window_bytes: number;
+  receiver_window_bytes: number;
+  buffered_amount_bytes: number;
+  smoothed_rtt_ms: number;
+}
+
+interface SessionTelemetry {
+  id: string;
+  active_streams: number;
+  local_addr?: string;
+  remote_addr?: string;
+  bytes_sent?: number;
+  bytes_received?: number;
+  sctp?: SCTPStats;
+}
+
 export interface ManagedTunnel {
   id: string;
   kind: TunnelKind;
@@ -135,6 +153,8 @@ export interface ManagedTunnel {
   restarts: number;
   path_mode?: 'direct' | 'relay' | string;
   rtt_ms?: number;
+  sctp?: SCTPStats;
+  session_stats?: SessionTelemetry[];
   active_sessions?: number;
   active_streams?: number;
   total_streams?: number;

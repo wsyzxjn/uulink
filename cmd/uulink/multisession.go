@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wsyzxjn/uulink/pkg/api"
@@ -146,6 +147,7 @@ func multiSessionShares(roomFile string, shareJoin, shareGuest bool, shareID, sh
 
 type multiSessionControllerOptions struct {
 	transportMode peer.TransportMode
+	onReady       func()
 	useGuest      bool
 	shareIDs      string
 	shareCodes    string
@@ -198,21 +200,20 @@ func (s *sessionRuntime) activate(fn func()) {
 // sessionSet owns pooled sessions and reports failures that require shutting
 // down the whole pool. Individual transport failures are repaired per slot.
 type sessionSet struct {
-	transportTimeout time.Duration
-	mu               sync.Mutex
-	sessions         []*sessionRuntime
-	failed           chan error
-	ready            chan struct{}
-	once             sync.Once
-	closed           bool
-	ctx              context.Context
-	cancel           context.CancelFunc
-	jobs             sync.WaitGroup
+	mu       sync.Mutex
+	sessions []*sessionRuntime
+	failed   chan error
+	onReady  func()
+	once     sync.Once
+	closed   bool
+	ctx      context.Context
+	cancel   context.CancelFunc
+	jobs     sync.WaitGroup
 }
 
 func newSessionSet(parent context.Context) *sessionSet {
 	ctx, cancel := context.WithCancel(parent)
-	return &sessionSet{transportTimeout: time.Duration(settings.Defaults().TransportTimeoutSeconds) * time.Second, failed: make(chan error, 1), ready: make(chan struct{}), ctx: ctx, cancel: cancel}
+	return &sessionSet{failed: make(chan error, 1), ctx: ctx, cancel: cancel}
 }
 
 func (s *sessionSet) begin() bool {
@@ -293,26 +294,13 @@ func (s *sessionSet) startTunnelOnce(tun *tunnel.Tunnel, rules []tunnel.Rule, po
 			logging.Infof("inbound port mapping active (no local listeners configured)")
 		}
 		logSecurityPolicy(policy)
-		close(s.ready)
+		if s.onReady != nil {
+			s.onReady()
+		}
 	})
 }
 
-// waitForShutdown blocks until ctx is cancelled, a session fails, or (when
-// relay is required) readiness times out.
-func (s *sessionSet) waitForShutdown(ctx context.Context, requireReady bool) error {
-	if requireReady {
-		select {
-		case <-s.ready:
-			logging.Infof("transport relay ready")
-		case <-time.After(s.transportTimeout):
-			return fmt.Errorf("transport relay required: connection not ready within %s", s.transportTimeout)
-		case <-ctx.Done():
-			logging.Infof("interrupted, shutting down")
-			return nil
-		case err := <-s.failed:
-			return err
-		}
-	}
+func (s *sessionSet) waitForShutdown(ctx context.Context) error {
 	select {
 	case <-ctx.Done():
 		logging.Infof("interrupted, shutting down")
@@ -385,39 +373,65 @@ func doMultiSessionController(ctx context.Context, client *api.Client, cfg *auth
 		return err
 	}
 	tun.SetSecurityPolicy(secPolicy)
+	defer attachTelemetry(ctx, nil, pool, tun)()
 	defer tun.Stop()
 
 	set := newSessionSet(ctx)
-	set.transportTimeout = time.Duration(cfg.Network.TransportTimeoutSeconds) * time.Second
+	set.onReady = options.onReady
 	defer set.closeAll()
 
 	// Every session requires relay when the controller asked for it; the
 	// server side cannot request relay for a pooled guest room.
 	useGuest := options.useGuest || cfg.JWT == ""
-	for index, entry := range shares {
-		if ctx.Err() != nil {
-			return nil
+	var guestConfigs []auth.Config
+	if useGuest {
+		guestConfigs = make([]auth.Config, len(shares))
+		for index := range shares {
+			guestConfigs[index] = *cfg
+			if index > 0 {
+				guestConfigs[index].UnboundClientID = ""
+				guestConfigs[index].UnboundDeviceID = ""
+				guestConfigs[index].UnboundPlatform = 0
+			}
+		}
+	}
+	set.startShareSlots(shares, func(ctx context.Context, index int, entry shareEntry) (*sessionRuntime, error) {
+		client, cfg := client, cfg
+		if useGuest {
+			cfg = &guestConfigs[index]
+			client = api.NewClient(cfg)
 		}
 		sessionID := fmt.Sprintf("session-%d", index+1)
-		start := func(ctx context.Context) (*sessionRuntime, error) {
-			id := nextSessionID(sessionID)
-			rt, err := startPooledController(ctx, client, cfg, tun, pool, set, id, entry, useGuest, options.transportMode, options.p2pTimeout, rules, secPolicy)
-			if errors.Is(err, errP2PTimeout) && options.transportMode == peer.TransportAuto {
-				logging.Infof("[multisession] %s: P2P timed out, retrying with relay transport", id)
-				rt, err = startPooledController(ctx, client, cfg, tun, pool, set, nextSessionID(sessionID), entry, useGuest, peer.TransportRelay, options.p2pTimeout, rules, secPolicy)
-			}
-			return rt, err
+		id := nextSessionID(sessionID)
+		rt, err := startPooledController(ctx, client, cfg, tun, pool, set, id, entry, useGuest, options.transportMode, options.p2pTimeout, rules, secPolicy)
+		if errors.Is(err, errP2PTimeout) && options.transportMode == peer.TransportAuto {
+			logging.Infof("[multisession] %s: P2P timed out, retrying with relay transport", id)
+			rt, err = startPooledController(ctx, client, cfg, tun, pool, set, nextSessionID(sessionID), entry, useGuest, peer.TransportRelay, options.p2pTimeout, rules, secPolicy)
 		}
-		rt, err := start(ctx)
-		if err != nil {
-			return fmt.Errorf("%s: %w", sessionID, err)
-		}
-		set.add(rt)
-		set.maintainSession(rt, start)
-	}
+		return rt, err
+	})
 
 	logging.Infof("waiting for WebRTC connections")
-	return set.waitForShutdown(ctx, options.transportMode == peer.TransportRelay)
+	return set.waitForShutdown(ctx)
+}
+
+func (s *sessionSet) startShareSlots(shares []shareEntry, start func(context.Context, int, shareEntry) (*sessionRuntime, error)) {
+	var remaining atomic.Int32
+	remaining.Store(int32(len(shares)))
+	for index, entry := range shares {
+		s.maintainSession(nil, func(ctx context.Context) (*sessionRuntime, error) {
+			rt, err := start(ctx, index, entry)
+			if err != nil {
+				return nil, fmt.Errorf("session-%d: %w", index+1, err)
+			}
+			return rt, nil
+		}, func(err error) {
+			logging.Warnf("[pool] cannot join: %v", err)
+			if remaining.Add(-1) == 0 {
+				s.fail(fmt.Errorf("all share slots failed permanently: %w", err))
+			}
+		})
+	}
 }
 
 func startPooledController(ctx context.Context, client *api.Client, cfg *auth.Config, tun *tunnel.Tunnel, pool *tunnel.SessionPool, set *sessionSet, sessionID string, entry shareEntry, useGuest bool, transportMode peer.TransportMode, p2pTimeout time.Duration, rules []tunnel.Rule, secPolicy tunnel.SecurityPolicy) (*sessionRuntime, error) {
@@ -537,7 +551,7 @@ func startPooledController(ctx context.Context, client *api.Client, cfg *auth.Co
 
 // doMultiSessionUnboundGuestServe creates one unbound guest room per session
 // and serves the configured rules through the pooled sessions.
-func doMultiSessionUnboundGuestServe(ctx context.Context, cfg *auth.Config, rules []tunnel.Rule, roomFile string, shareOptions guestShareOptions, policy tunnel.SecurityPolicy, targetSessions int) error {
+func doMultiSessionUnboundGuestServe(ctx context.Context, cfg *auth.Config, rules []tunnel.Rule, roomFile string, shareOptions guestShareOptions, policy tunnel.SecurityPolicy, targetSessions int, onReady func()) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -556,10 +570,11 @@ func doMultiSessionUnboundGuestServe(ctx context.Context, cfg *auth.Config, rule
 		return err
 	}
 	tun.SetSecurityPolicy(policy)
+	defer attachTelemetry(ctx, nil, pool, tun)()
 	defer tun.Stop()
 
 	set := newSessionSet(ctx)
-	set.transportTimeout = time.Duration(cfg.Network.TransportTimeoutSeconds) * time.Second
+	set.onReady = onReady
 	defer set.closeAll()
 	shares := make([]*api.GuestShareInfo, targetSessions)
 	configs := make([]auth.Config, targetSessions)
@@ -621,10 +636,10 @@ func doMultiSessionUnboundGuestServe(ctx context.Context, cfg *auth.Config, rule
 				return nil, err
 			}
 			return rt, nil
-		})
+		}, set.fail)
 	}
 
-	return set.waitForShutdown(ctx, false)
+	return set.waitForShutdown(ctx)
 }
 
 func startPooledGuestServer(ctx context.Context, client *api.Client, cfg *auth.Config, tun *tunnel.Tunnel, pool *tunnel.SessionPool, set *sessionSet, sessionID, hostname string, shareOptions guestShareOptions, rules []tunnel.Rule, policy tunnel.SecurityPolicy) (*sessionRuntime, *api.GuestShareInfo, error) {

@@ -1,6 +1,7 @@
 # Binaries
 /uulink
 /uulink.exe
+/uulink-pr527
 *.exe
 *.dll
 *.so
@@ -45,6 +46,11 @@ Thumbs.db
 *.test
 *.out
 coverage.*
+
+# Local performance tools and test output
+/tools/perf/
+/trial-*.json
+__pycache__/
 
 # Docker local overrides and bind-mount state
 docker-compose.override.yml

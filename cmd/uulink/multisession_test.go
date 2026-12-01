@@ -2,9 +2,86 @@ package main
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net"
 	"testing"
 	"time"
 )
+
+func TestShareSlotsStartAndRetryIndependently(t *testing.T) {
+	set := newSessionSet(context.Background())
+	defer set.closeAll()
+	sender, receiver := net.Pipe()
+	defer receiver.Close()
+	_ = receiver.SetDeadline(time.Now().Add(5 * time.Second))
+	healthy := &sessionRuntime{id: "healthy", done: make(chan struct{}), cleanup: func() { _ = sender.Close() }}
+	var attempts int
+	firstRead := make(chan struct{})
+	repaired := make(chan struct{})
+	set.startShareSlots([]shareEntry{{ID: "later"}, {ID: "healthy"}, {ID: "invalid"}},
+		func(ctx context.Context, _ int, share shareEntry) (*sessionRuntime, error) {
+			switch share.ID {
+			case "later":
+				attempts++
+				if attempts == 1 {
+					select {
+					case <-firstRead:
+						return nil, errors.New("temporary room failure")
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+				close(repaired)
+				return &sessionRuntime{id: "repaired", done: make(chan struct{})}, nil
+			case "healthy":
+				go func() {
+					defer sender.Close()
+					_, _ = io.WriteString(sender, "first ")
+					select {
+					case <-repaired:
+						_, _ = io.WriteString(sender, "last")
+					case <-set.ctx.Done():
+					}
+				}()
+				return healthy, nil
+			default:
+				return nil, permanent(errors.New("invalid share"))
+			}
+		})
+	first := make([]byte, len("first "))
+	if _, err := io.ReadFull(receiver, first); err != nil || string(first) != "first " {
+		t.Fatalf("initial download: %q, %v", first, err)
+	}
+	close(firstRead)
+	if data, err := io.ReadAll(receiver); err != nil || string(data) != "last" {
+		t.Fatalf("download across slot recovery: %q, %v", data, err)
+	}
+	select {
+	case <-healthy.done:
+		t.Fatal("healthy session closed")
+	case err := <-set.failed:
+		t.Fatalf("a single slot failed the pool: %v", err)
+	default:
+	}
+}
+
+func TestShareSlotsStopWhenAllFailuresArePermanent(t *testing.T) {
+	set := newSessionSet(context.Background())
+	defer set.closeAll()
+	set.startShareSlots([]shareEntry{{ID: "one"}, {ID: "two"}},
+		func(context.Context, int, shareEntry) (*sessionRuntime, error) {
+			return nil, permanent(errors.New("invalid code"))
+		})
+	select {
+	case err := <-set.failed:
+		if !isPermanentError(err) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no usable shares, but pool did not report failure")
+	}
+}
 
 func TestSessionRepairKeepsHealthySession(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -21,7 +98,7 @@ func TestSessionRepairKeepsHealthySession(t *testing.T) {
 		rt := &sessionRuntime{id: "replacement", done: make(chan struct{})}
 		repaired <- rt
 		return rt, nil
-	})
+	}, set.fail)
 	select {
 	case <-repaired:
 	case <-time.After(time.Second):

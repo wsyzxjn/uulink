@@ -53,17 +53,19 @@ type managedTunnel struct {
 	LastError    string        `json:"last_error,omitempty"`
 	Restarts     int           `json:"restarts"`
 
-	PathMode       string  `json:"path_mode,omitempty"`
-	RTTMs          float64 `json:"rtt_ms,omitempty"`
-	ActiveSessions int     `json:"active_sessions"`
-	ActiveStreams  int     `json:"active_streams"`
-	TotalStreams   uint64  `json:"total_streams"`
-	BytesSent      uint64  `json:"bytes_sent"`
-	BytesReceived  uint64  `json:"bytes_received"`
-	TxBps          uint64  `json:"tx_bps"`
-	RxBps          uint64  `json:"rx_bps"`
-	LocalAddr      string  `json:"local_addr,omitempty"`
-	RemoteAddr     string  `json:"remote_addr,omitempty"`
+	PathMode       string             `json:"path_mode,omitempty"`
+	RTTMs          float64            `json:"rtt_ms,omitempty"`
+	SCTP           *peer.SCTPStats    `json:"sctp,omitempty"`
+	SessionStats   []sessionTelemetry `json:"session_stats,omitempty"`
+	ActiveSessions int                `json:"active_sessions"`
+	ActiveStreams  int                `json:"active_streams"`
+	TotalStreams   uint64             `json:"total_streams"`
+	BytesSent      uint64             `json:"bytes_sent"`
+	BytesReceived  uint64             `json:"bytes_received"`
+	TxBps          uint64             `json:"tx_bps"`
+	RxBps          uint64             `json:"rx_bps"`
+	LocalAddr      string             `json:"local_addr,omitempty"`
+	RemoteAddr     string             `json:"remote_addr,omitempty"`
 
 	cancel    context.CancelFunc   `json:"-"`
 	telemetry *tunnelTelemetrySink `json:"-"`
@@ -239,8 +241,6 @@ func (s *dashboardServer) registerPrimaryTunnel(meta managedTunnel, sink *tunnel
 		if cur, ok := s.tunnels[primaryID]; ok {
 			cur.ShareID = connectID
 			cur.ShareCode = connectCode
-			cur.Status = "running"
-			cur.LastError = ""
 		}
 	}
 	return onEvent, onShareReady
@@ -962,6 +962,8 @@ func (s *dashboardServer) handleTunnels(w http.ResponseWriter, r *http.Request) 
 				snap := t.telemetry.snapshot()
 				cp.PathMode = snap.PathMode
 				cp.RTTMs = snap.RTTMs
+				cp.SCTP = snap.SCTP
+				cp.SessionStats = snap.SessionStats
 				cp.ActiveSessions = snap.ActiveSessions
 				cp.ActiveStreams = snap.ActiveStreams
 				cp.TotalStreams = snap.TotalStreams
@@ -1151,8 +1153,8 @@ func (s *dashboardServer) startTunnel(req startTunnelRequest) (*managedTunnel, e
 			mt.Label = fmt.Sprintf("被控服务 · %s", hostname)
 		}
 		runFn = func() error {
-			return recoverTunnelContext(ctx, updateState, func(runCtx context.Context) error {
-				return doServe(runCtx, client, &cfgCopy, rules, s.configPath, "", policy, sessPol.target)
+			return recoverTunnelContext(ctx, updateState, func(runCtx context.Context, ready func()) error {
+				return doServe(runCtx, client, &cfgCopy, rules, s.configPath, "", policy, sessPol.target, ready)
 			})
 		}
 
@@ -1249,18 +1251,16 @@ func (s *dashboardServer) startTunnel(req startTunnelRequest) (*managedTunnel, e
 				if cur, ok := s.tunnels[id]; ok {
 					cur.ShareID = connectID
 					cur.ShareCode = connectCode
-					cur.Status = "running"
-					cur.LastError = ""
 				}
 				s.tunnelsMu.Unlock()
 			},
 		}
 		runFn = func() error {
-			return recoverTunnelContext(ctx, updateState, func(runCtx context.Context) error {
+			return recoverTunnelContext(ctx, updateState, func(runCtx context.Context, ready func()) error {
 				if req.UseAccount {
-					return doGuestServe(runCtx, client, &cfgCopy, rules, "", shareOpts, policy, sessPol.target)
+					return doGuestServe(runCtx, client, &cfgCopy, rules, "", shareOpts, policy, sessPol.target, ready)
 				}
-				return doUnboundGuestServe(runCtx, client, &cfgCopy, rules, "", shareOpts, policy, sessPol.target)
+				return doUnboundGuestServe(runCtx, client, &cfgCopy, rules, "", shareOpts, policy, sessPol.target, ready)
 			})
 		}
 

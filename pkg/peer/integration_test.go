@@ -420,6 +420,22 @@ func TestControllerAndControlledPeersCarrySymmetricTunnel(t *testing.T) {
 		}
 	}
 
+	for _, endpoint := range []*Peer{controller, controlled} {
+		endpoint.mu.Lock()
+		start, selected, secured := endpoint.transportStarted, endpoint.iceSelected, endpoint.dtlsConnected
+		endpoint.mu.Unlock()
+		if start.IsZero() || selected.Before(start) || secured.Before(selected) {
+			t.Fatalf("missing or unordered startup milestones: start=%v ice=%v dtls=%v", start, selected, secured)
+		}
+		stats := endpoint.ConnectionStats()
+		if stats.BytesSent == 0 || stats.BytesReceived == 0 || stats.LocalAddr == "" || stats.RemoteAddr == "" {
+			t.Fatalf("missing selected ICE pair telemetry after bidirectional echo: %+v", stats)
+		}
+		if stats.SCTP == nil || stats.SCTP.CongestionWindowBytes == 0 {
+			t.Fatalf("missing established SCTP congestion window: %+v", stats.SCTP)
+		}
+	}
+
 	// Only the denied connection is closed. The same peer can immediately
 	// carry an allowed connection without another signaling handshake.
 	controlledTunnel.SetSecurityPolicy(tunnel.SecurityPolicy{AllowedPorts: map[int]bool{}})

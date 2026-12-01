@@ -139,8 +139,8 @@ func runShareServe(g *globalOptions, opts *shareServeOptions) error {
 	if opts.account {
 		return runWithControlAPI(g, cfg, serveMeta, func(ctx context.Context, onEvent func(string, error), onShareReady func(string, string)) error {
 			shareOptions.OnShareReady = onShareReady
-			return recoverTunnelContext(ctx, onEvent, func(runCtx context.Context) error {
-				return doGuestServe(runCtx, client, cfg, rules, opts.roomFile, shareOptions, policy, sessions.target)
+			return recoverTunnelContext(ctx, onEvent, func(runCtx context.Context, ready func()) error {
+				return doGuestServe(runCtx, client, cfg, rules, opts.roomFile, shareOptions, policy, sessions.target, ready)
 			})
 		})
 	}
@@ -151,15 +151,15 @@ func runShareServe(g *globalOptions, opts *shareServeOptions) error {
 	if sessions.target > 1 && !useCustom && !sessions.auto {
 		return runWithControlAPI(g, cfg, serveMeta, func(ctx context.Context, onEvent func(string, error), onShareReady func(string, string)) error {
 			shareOptions.OnShareReady = onShareReady
-			return recoverTunnelContext(ctx, onEvent, func(runCtx context.Context) error {
-				return doMultiSessionUnboundGuestServe(runCtx, cfg, rules, opts.roomFile, shareOptions, policy, sessions.target)
+			return recoverTunnelContext(ctx, onEvent, func(runCtx context.Context, ready func()) error {
+				return doMultiSessionUnboundGuestServe(runCtx, cfg, rules, opts.roomFile, shareOptions, policy, sessions.target, ready)
 			})
 		})
 	}
 	return runWithControlAPI(g, cfg, serveMeta, func(ctx context.Context, onEvent func(string, error), onShareReady func(string, string)) error {
 		shareOptions.OnShareReady = onShareReady
-		return recoverTunnelContext(ctx, onEvent, func(runCtx context.Context) error {
-			return doUnboundGuestServe(runCtx, client, cfg, rules, opts.roomFile, shareOptions, policy, sessions.target)
+		return recoverTunnelContext(ctx, onEvent, func(runCtx context.Context, ready func()) error {
+			return doUnboundGuestServe(runCtx, client, cfg, rules, opts.roomFile, shareOptions, policy, sessions.target, ready)
 		})
 	})
 }
@@ -273,13 +273,14 @@ func runShareJoin(g *globalOptions, opts *shareJoinOptions) error {
 			LanMotd:      opts.ctrl.lanMotd,
 		}
 		return runWithControlAPI(g, cfg, joinMeta, func(ctx context.Context, onEvent func(string, error), _ func(string, string)) error {
-			return runWithRelayFallbackContext(ctx, transportMode, opts.ctrl.p2pTimeout, onEvent, func(runCtx context.Context, mode peer.TransportMode, _ func()) error {
+			return runWithRelayFallbackContext(ctx, transportMode, opts.ctrl.p2pTimeout, onEvent, func(runCtx context.Context, mode peer.TransportMode, ready func()) error {
 				return doMultiSessionController(runCtx, client, cfg, rules, shares, multiSessionControllerOptions{
 					transportMode: mode,
 					useGuest:      guest,
 					shareIDs:      id,
 					shareCodes:    code,
 					p2pTimeout:    opts.ctrl.p2pTimeout,
+					onReady:       ready,
 				}, policy)
 			})
 		})

@@ -44,6 +44,8 @@ var drainBufPool = sync.Pool{
 	},
 }
 
+var streamBufPool = sync.Pool{New: func() any { return new([32 << 10]byte) }}
+
 // SecurityPolicy defines which TCP targets an incoming channel may reach.
 //
 // Loopback services are intentionally trusted. A local proxy listening on
@@ -513,16 +515,25 @@ func (t *Tunnel) bridge(ctx context.Context, conn net.Conn, ch datachannel.ReadW
 	sendDone := make(chan error, 1)
 	recvDone := make(chan error, 1)
 	peerEOF := make(chan struct{}, 1)
-	go func() { sendDone <- t.sendTCP(conn, ch) }()
-	go func() { recvDone <- t.receiveTCP(conn, ch, peerEOF) }()
+	idleTimeout := time.Duration(t.network.HalfCloseTimeoutSeconds) * time.Second
+	var idleTimer atomic.Pointer[time.Timer]
+	progress := func() {
+		if timer := idleTimer.Load(); timer != nil {
+			timer.Reset(idleTimeout)
+		}
+	}
+	go func() { sendDone <- t.sendTCP(conn, ch, progress) }()
+	go func() { recvDone <- t.receiveTCP(conn, ch, peerEOF, progress) }()
 
-	localEOF := false
-	remoteEOF := false
-	setHalfCloseDeadline := func() {
-		deadline := time.Now().Add(time.Duration(t.network.HalfCloseTimeoutSeconds) * time.Second)
-		_ = conn.SetDeadline(deadline)
-		_ = ch.SetReadDeadline(deadline)
-		_ = ch.SetWriteDeadline(deadline)
+	var idle <-chan time.Time
+	halfClose := func() {
+		if idleTimer.Load() != nil {
+			_ = ch.SetReadDeadline(time.Now())
+			return
+		}
+		timer := time.NewTimer(idleTimeout)
+		idleTimer.Store(timer)
+		idle = timer.C
 	}
 
 	for sendDone != nil || recvDone != nil {
@@ -533,20 +544,13 @@ func (t *Tunnel) bridge(ctx context.Context, conn net.Conn, ch datachannel.ReadW
 				interrupt(ch, conn)
 				continue
 			}
-			localEOF = true
-			if remoteEOF {
-				_ = ch.SetReadDeadline(time.Now())
-			} else {
-				setHalfCloseDeadline()
-			}
+			halfClose()
 		case <-peerEOF:
 			peerEOF = nil
-			remoteEOF = true
-			if localEOF {
-				_ = ch.SetReadDeadline(time.Now())
-			} else {
-				setHalfCloseDeadline()
-			}
+			halfClose()
+		case <-idle:
+			idle = nil
+			interrupt(ch, conn)
 		case err := <-recvDone:
 			recvDone = nil
 			if err != nil {
@@ -554,18 +558,23 @@ func (t *Tunnel) bridge(ctx context.Context, conn net.Conn, ch datachannel.ReadW
 			}
 		}
 	}
+	if timer := idleTimer.Load(); timer != nil {
+		timer.Stop()
+	}
 }
 
-func (t *Tunnel) sendTCP(conn net.Conn, ch datachannel.ReadWriteCloserDeadliner) error {
-	buf := make([]byte, 32<<10)
+func (t *Tunnel) sendTCP(conn net.Conn, ch datachannel.ReadWriteCloserDeadliner, progress func()) error {
+	buf := streamBufPool.Get().(*[32 << 10]byte)
+	defer streamBufPool.Put(buf)
 	for {
-		n, err := conn.Read(buf)
+		n, err := conn.Read(buf[:])
 		if n > 0 {
 			written, writeErr := ch.Write(buf[:n])
 			t.bytesSent.Add(uint64(written))
 			if writeErr != nil {
 				return writeErr
 			}
+			progress()
 		}
 		if err == io.EOF {
 			_, err = ch.Write(nil)
@@ -577,11 +586,12 @@ func (t *Tunnel) sendTCP(conn net.Conn, ch datachannel.ReadWriteCloserDeadliner)
 	}
 }
 
-func (t *Tunnel) receiveTCP(conn net.Conn, ch datachannel.ReadWriteCloserDeadliner, peerEOF chan<- struct{}) error {
-	buf := make([]byte, 32<<10)
+func (t *Tunnel) receiveTCP(conn net.Conn, ch datachannel.ReadWriteCloserDeadliner, peerEOF chan<- struct{}, progress func()) error {
+	buf := streamBufPool.Get().(*[32 << 10]byte)
+	defer streamBufPool.Put(buf)
 	closedWrite := false
 	for {
-		n, text, err := ch.ReadDataChannel(buf)
+		n, text, err := ch.ReadDataChannel(buf[:])
 		if err != nil {
 			return err
 		}
@@ -604,5 +614,6 @@ func (t *Tunnel) receiveTCP(conn net.Conn, ch datachannel.ReadWriteCloserDeadlin
 		if err != nil {
 			return err
 		}
+		progress()
 	}
 }

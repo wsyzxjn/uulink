@@ -23,6 +23,7 @@ type Network struct {
 	UDPBufferBytes           int      `json:"udp_buffer_bytes,omitempty"`
 	SCTPReceiveBufferBytes   int      `json:"sctp_receive_buffer_bytes,omitempty"`
 	SCTPMinCwndBytes         int      `json:"sctp_min_cwnd_bytes,omitempty"`
+	SCTPCwndCAStepBytes      int      `json:"sctp_cwnd_ca_step_bytes,omitempty"`
 	SCTPRTOMaxMS             int      `json:"sctp_rto_max_ms,omitempty"`
 	SessionLimit             int      `json:"session_limit,omitempty"`
 }
@@ -50,6 +51,7 @@ func (n Network) Resolve() (Network, error) {
 		{"udp_buffer_bytes", &n.UDPBufferBytes, 4 << 20, 64 << 20},
 		{"sctp_receive_buffer_bytes", &n.SCTPReceiveBufferBytes, 4 << 20, 64 << 20},
 		{"sctp_min_cwnd_bytes", &n.SCTPMinCwndBytes, 128 << 10, 16 << 20},
+		{"sctp_cwnd_ca_step_bytes", &n.SCTPCwndCAStepBytes, 32 << 10, 16 << 20},
 		{"sctp_rto_max_ms", &n.SCTPRTOMaxMS, 1500, 60000},
 		{"session_limit", &n.SessionLimit, DefaultSessionLimit, HardSessionLimit},
 	} {

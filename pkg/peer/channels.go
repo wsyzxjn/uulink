@@ -4,10 +4,28 @@ import (
 	"context"
 	"errors"
 	"net"
+	"time"
 
 	"github.com/pion/datachannel"
 	"github.com/pion/webrtc/v4"
+	"github.com/wsyzxjn/uulink/pkg/logging"
 )
+
+func (p *Peer) attachPeerConnection(pc *webrtc.PeerConnection) {
+	p.mu.Lock()
+	p.pc = pc
+	p.transportStarted = time.Now()
+	p.iceSelected = time.Time{}
+	p.dtlsConnected = time.Time{}
+	p.mu.Unlock()
+	pc.SCTP().Transport().OnStateChange(func(state webrtc.DTLSTransportState) {
+		if state == webrtc.DTLSTransportStateConnected {
+			p.mu.Lock()
+			p.dtlsConnected = time.Now()
+			p.mu.Unlock()
+		}
+	})
+}
 
 func (p *Peer) acceptDataChannel(dc *webrtc.DataChannel) {
 	switch dc.Label() {
@@ -44,8 +62,14 @@ func (p *Peer) attachControl(dc *webrtc.DataChannel) {
 			return
 		}
 		p.control = ch
+		start, selected, secured, opened := p.transportStarted, p.iceSelected, p.dtlsConnected, time.Now()
 		close(p.controlReady)
 		p.mu.Unlock()
+		if !start.IsZero() && !selected.Before(start) && !secured.Before(selected) {
+			logging.Infof("[startup] ice_selected_ms=%d dtls_ready_ms=%d control_open_ms=%d transport_total_ms=%d",
+				selected.Sub(start).Milliseconds(), secured.Sub(selected).Milliseconds(),
+				opened.Sub(secured).Milliseconds(), opened.Sub(start).Milliseconds())
+		}
 
 		select {
 		case <-p.controlHandlerReady:

@@ -61,8 +61,8 @@ policy flags.`,
 				AllowLAN:  policy.AllowLAN,
 			}
 			return runWithControlAPI(g, cfg, meta, func(ctx context.Context, onEvent func(string, error), _ func(string, string)) error {
-				return recoverTunnelContext(ctx, onEvent, func(runCtx context.Context) error {
-					return doServe(runCtx, client, cfg, rules, g.configPath, opts.roomFile, policy, sessions.target)
+				return recoverTunnelContext(ctx, onEvent, func(runCtx context.Context, ready func()) error {
+					return doServe(runCtx, client, cfg, rules, g.configPath, opts.roomFile, policy, sessions.target, ready)
 				})
 			})
 		},

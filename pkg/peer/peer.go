@@ -160,6 +160,9 @@ type Peer struct {
 	pc                     *webrtc.PeerConnection
 	control                datachannel.ReadWriteCloserDeadliner
 	controlReady           chan struct{}
+	transportStarted       time.Time
+	iceSelected            time.Time
+	dtlsConnected          time.Time
 	controlHandler         func([]byte)
 	controlHandlerReady    chan struct{}
 	tcpHandler             func(datachannel.ReadWriteCloserDeadliner)
@@ -433,20 +436,13 @@ func (b *bufferedNet) DialUDP(network string, laddr, raddr *net.UDPAddr) (transp
 	return conn, err
 }
 
-// sctpCwndCAStep is how far the SCTP congestion window grows per round trip
-// once it is above ssthresh. Relay paths drop packets that are not congestion
-// signals; at pion's default of one MTU per round trip a halved window on a
-// 165 ms path takes minutes to refill, while 32 KiB takes about ten seconds,
-// comparable to CUBIC's recovery at that latency.
-const sctpCwndCAStep = 32 << 10
-
 func newWebRTCAPI(network settings.Network) *webrtc.API {
 	s := webrtc.SettingEngine{LoggerFactory: newPionLoggerFactory()}
 	s.DetachDataChannels()
 	s.EnableDataChannelBlockWrite(true)
 	s.SetSCTPMaxReceiveBufferSize(uint32(network.SCTPReceiveBufferBytes))
 	s.SetSCTPMinCwnd(uint32(network.SCTPMinCwndBytes))
-	s.SetSCTPCwndCAStep(sctpCwndCAStep)
+	s.SetSCTPCwndCAStep(uint32(network.SCTPCwndCAStepBytes))
 	s.SetSCTPRTOMax(time.Duration(network.SCTPRTOMaxMS) * time.Millisecond)
 	if stdNet, err := stdnet.NewNet(); err == nil {
 		s.SetNet(&bufferedNet{Net: stdNet, bufferBytes: network.UDPBufferBytes})
@@ -482,9 +478,7 @@ func (p *Peer) Connect(iceServers []webrtc.ICEServer) error {
 	if err != nil {
 		return fmt.Errorf("new peer connection: %w", err)
 	}
-	p.mu.Lock()
-	p.pc = pc
-	p.mu.Unlock()
+	p.attachPeerConnection(pc)
 
 	pc.OnICECandidate(p.onICECandidate)
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
@@ -749,9 +743,7 @@ func (p *Peer) answerControlledOffer(msg soacEvent) error {
 	if err != nil {
 		return fmt.Errorf("new peer connection: %w", err)
 	}
-	p.mu.Lock()
-	p.pc = pc
-	p.mu.Unlock()
+	p.attachPeerConnection(pc)
 	pc.OnICECandidate(p.onICECandidate)
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		logging.Infof("[peer] connection state: %s", state.String())
@@ -884,21 +876,33 @@ func (p *Peer) SelectedPairMode() string {
 
 // ConnectionStats summarizes the active ICE candidate pair and transport telemetry.
 type ConnectionStats struct {
-	State         string  `json:"state,omitempty"`
-	Mode          string  `json:"mode,omitempty"`
-	RTTMs         float64 `json:"rtt_ms,omitempty"`
-	BytesSent     uint64  `json:"bytes_sent,omitempty"`
-	BytesReceived uint64  `json:"bytes_received,omitempty"`
-	LocalAddr     string  `json:"local_addr,omitempty"`
-	RemoteAddr    string  `json:"remote_addr,omitempty"`
+	State         string     `json:"state,omitempty"`
+	Mode          string     `json:"mode,omitempty"`
+	RTTMs         float64    `json:"rtt_ms,omitempty"`
+	BytesSent     uint64     `json:"bytes_sent,omitempty"`
+	BytesReceived uint64     `json:"bytes_received,omitempty"`
+	LocalAddr     string     `json:"local_addr,omitempty"`
+	RemoteAddr    string     `json:"remote_addr,omitempty"`
+	SCTP          *SCTPStats `json:"sctp,omitempty"`
 }
 
-// ConnectionStats reads a non-blocking snapshot of the active ICE pair telemetry.
+type SCTPStats struct {
+	CongestionWindowBytes uint32  `json:"congestion_window_bytes"`
+	ReceiverWindowBytes   uint32  `json:"receiver_window_bytes"`
+	BufferedAmountBytes   int     `json:"buffered_amount_bytes"`
+	SmoothedRTTMs         float64 `json:"smoothed_rtt_ms"`
+}
+
+// ConnectionStats reads the active ICE pair telemetry.
 func (p *Peer) ConnectionStats() ConnectionStats {
 	p.mu.Lock()
 	pc := p.pc
 	pair := p.selectedPair
 	p.mu.Unlock()
+	return connectionStats(pc, pair)
+}
+
+func connectionStats(pc *webrtc.PeerConnection, pair *webrtc.ICECandidatePair) ConnectionStats {
 	if pc == nil {
 		return ConnectionStats{}
 	}
@@ -915,12 +919,21 @@ func (p *Peer) ConnectionStats() ConnectionStats {
 	if state == webrtc.PeerConnectionStateClosed || state == webrtc.PeerConnectionStateFailed {
 		return out
 	}
-	if stats, ok := pc.GetStats().GetICECandidatePairStats(pair); ok {
+	transport := pc.SCTP()
+	if stats, ok := transport.Transport().ICETransport().GetSelectedCandidatePairStats(); ok {
 		if stats.CurrentRoundTripTime > 0 {
 			out.RTTMs = stats.CurrentRoundTripTime * 1000
 		}
 		out.BytesSent = stats.BytesSent
 		out.BytesReceived = stats.BytesReceived
+	}
+	if stats := transport.Stats(); stats.MTU > 0 {
+		out.SCTP = &SCTPStats{
+			CongestionWindowBytes: stats.CongestionWindow,
+			ReceiverWindowBytes:   stats.ReceiverWindow,
+			BufferedAmountBytes:   transport.BufferedAmount(),
+			SmoothedRTTMs:         stats.SmoothedRoundTripTime * 1000,
+		}
 	}
 	return out
 }
@@ -972,6 +985,9 @@ func (p *Peer) setSelectedCandidatePair(pc *webrtc.PeerConnection, role string, 
 	}
 
 	p.mu.Lock()
+	if p.iceSelected.IsZero() {
+		p.iceSelected = time.Now()
+	}
 	p.selectedPair = pair
 	running := p.statsRunning
 	p.statsRunning = true
@@ -1003,32 +1019,27 @@ func (p *Peer) logConnectionStats(pc *webrtc.PeerConnection, role string) {
 	p.mu.Lock()
 	pair := p.selectedPair
 	p.mu.Unlock()
-	if pair == nil || pair.Local == nil || pair.Remote == nil {
+	stats := connectionStats(pc, pair)
+	if stats.Mode == "" {
 		return
 	}
 
+	if stats.State == webrtc.PeerConnectionStateClosed.String() || stats.State == webrtc.PeerConnectionStateFailed.String() {
+		logging.Infof("[%s peer] connection status: state=%s mode=%s", role, stats.State, stats.Mode)
+		return
+	}
 	rtt := "unavailable"
-	var bytesSent, bytesReceived uint64
-	// Stats on a closed connection only make pion log "agent is closed".
-	state := pc.ConnectionState()
-	if state == webrtc.PeerConnectionStateClosed || state == webrtc.PeerConnectionStateFailed {
-		logging.Infof("[%s peer] connection status: state=%s mode=%s", role, state.String(), candidatePairMode(pair))
-		return
+	if stats.RTTMs > 0 {
+		rtt = strconv.FormatFloat(stats.RTTMs, 'f', 1, 64) + "ms"
 	}
-	if stats, ok := pc.GetStats().GetICECandidatePairStats(pair); ok {
-		if stats.CurrentRoundTripTime > 0 {
-			rtt = strconv.FormatFloat(stats.CurrentRoundTripTime*1000, 'f', 1, 64) + "ms"
-		}
-		bytesSent = stats.BytesSent
-		bytesReceived = stats.BytesReceived
+	var sctp string
+	if stats.SCTP != nil {
+		sctp = fmt.Sprintf(" sctp_cwnd=%dB sctp_rwnd=%dB sctp_srtt=%.1fms sctp_buffered=%dB",
+			stats.SCTP.CongestionWindowBytes, stats.SCTP.ReceiverWindowBytes, stats.SCTP.SmoothedRTTMs, stats.SCTP.BufferedAmountBytes)
 	}
-
 	logging.Infof(
-		"[%s peer] connection status: state=%s mode=%s local=%s:%d/%s remote=%s:%d/%s rtt=%s sent=%dB received=%dB",
-		role, pc.ConnectionState().String(), candidatePairMode(pair),
-		pair.Local.Address, pair.Local.Port, pair.Local.Typ,
-		pair.Remote.Address, pair.Remote.Port, pair.Remote.Typ,
-		rtt, bytesSent, bytesReceived,
+		"[%s peer] connection status: state=%s mode=%s local=%s remote=%s rtt=%s sent=%dB received=%dB%s",
+		role, stats.State, stats.Mode, stats.LocalAddr, stats.RemoteAddr, rtt, stats.BytesSent, stats.BytesReceived, sctp,
 	)
 }
 

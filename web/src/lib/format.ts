@@ -92,6 +92,9 @@ export function pathModeMeta(mode?: string, transport?: string): {
   if (mode === 'relay') {
     return { label: 'TURN 中继', tone: 'warning' };
   }
+  if (mode === 'mixed') {
+    return { label: '混合路径', tone: 'neutral' };
+  }
   if (transport === 'relay') {
     return { label: '强制中继', tone: 'warning' };
   }

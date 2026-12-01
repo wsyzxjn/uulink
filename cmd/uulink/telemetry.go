@@ -11,18 +11,26 @@ import (
 
 type telemetryContextKey struct{}
 
+type sessionTelemetry struct {
+	ID            string `json:"id"`
+	ActiveStreams int64  `json:"active_streams"`
+	peer.ConnectionStats
+}
+
 type tunnelTelemetrySnapshot struct {
-	PathMode       string  `json:"path_mode,omitempty"`
-	RTTMs          float64 `json:"rtt_ms,omitempty"`
-	ActiveSessions int     `json:"active_sessions"`
-	ActiveStreams  int     `json:"active_streams"`
-	TotalStreams   uint64  `json:"total_streams"`
-	BytesSent      uint64  `json:"bytes_sent"`
-	BytesReceived  uint64  `json:"bytes_received"`
-	TxBps          uint64  `json:"tx_bps"`
-	RxBps          uint64  `json:"rx_bps"`
-	LocalAddr      string  `json:"local_addr,omitempty"`
-	RemoteAddr     string  `json:"remote_addr,omitempty"`
+	PathMode       string             `json:"path_mode,omitempty"`
+	RTTMs          float64            `json:"rtt_ms,omitempty"`
+	SCTP           *peer.SCTPStats    `json:"sctp,omitempty"`
+	SessionStats   []sessionTelemetry `json:"session_stats,omitempty"`
+	ActiveSessions int                `json:"active_sessions"`
+	ActiveStreams  int                `json:"active_streams"`
+	TotalStreams   uint64             `json:"total_streams"`
+	BytesSent      uint64             `json:"bytes_sent"`
+	BytesReceived  uint64             `json:"bytes_received"`
+	TxBps          uint64             `json:"tx_bps"`
+	RxBps          uint64             `json:"rx_bps"`
+	LocalAddr      string             `json:"local_addr,omitempty"`
+	RemoteAddr     string             `json:"remote_addr,omitempty"`
 }
 
 type tunnelTelemetrySink struct {
@@ -88,31 +96,54 @@ func (s *tunnelTelemetrySink) snapshot() tunnelTelemetrySnapshot {
 	s.mu.Unlock()
 
 	var out tunnelTelemetrySnapshot
+	var primary peer.ConnectionStats
+	var primaryInPool bool
 	if pool != nil {
-		out.ActiveSessions = pool.SessionCount()
+		for _, info := range pool.Sessions() {
+			item := sessionTelemetry{ID: info.ID, ActiveStreams: info.ActiveStreams}
+			if provider, ok := info.Peer.(interface{ ConnectionStats() peer.ConnectionStats }); ok {
+				item.ConnectionStats = provider.ConnectionStats()
+			}
+			out.SessionStats = append(out.SessionStats, item)
+			if p != nil && info.ID == "primary" {
+				primary, primaryInPool = item.ConnectionStats, true
+			}
+		}
+		out.ActiveSessions = len(out.SessionStats)
 		if mode := pool.CurrentMode(); mode != "" && mode != "unavailable" {
+			out.PathMode = mode
+		}
+		if p == nil && len(out.SessionStats) > 0 {
+			mode := out.SessionStats[0].Mode
+			for _, item := range out.SessionStats[1:] {
+				if item.Mode != mode {
+					mode = "mixed"
+					break
+				}
+			}
 			out.PathMode = mode
 		}
 	}
 	if p != nil {
-		ps := p.ConnectionStats()
-		if ps.Mode != "" && ps.Mode != "unavailable" {
-			out.PathMode = ps.Mode
+		if !primaryInPool {
+			primary = p.ConnectionStats()
 		}
-		out.RTTMs = ps.RTTMs
-		out.LocalAddr = ps.LocalAddr
-		out.RemoteAddr = ps.RemoteAddr
-		out.BytesSent = ps.BytesSent
-		out.BytesReceived = ps.BytesReceived
+		if primary.Mode != "" && primary.Mode != "unavailable" {
+			out.PathMode = primary.Mode
+		}
+		out.RTTMs = primary.RTTMs
+		out.SCTP = primary.SCTP
+		out.LocalAddr = primary.LocalAddr
+		out.RemoteAddr = primary.RemoteAddr
+		out.BytesSent = primary.BytesSent
+		out.BytesReceived = primary.BytesReceived
 	}
 	if tun != nil {
 		ts := tun.Stats()
 		out.ActiveStreams = ts.ActiveStreams
 		out.TotalStreams = ts.TotalStreams
-		if ts.BytesSent > 0 || ts.BytesReceived > 0 {
-			out.BytesSent = ts.BytesSent
-			out.BytesReceived = ts.BytesReceived
-		}
+		out.BytesSent = ts.BytesSent
+		out.BytesReceived = ts.BytesReceived
 	}
 
 	now := time.Now()

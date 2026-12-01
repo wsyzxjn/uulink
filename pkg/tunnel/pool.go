@@ -23,6 +23,22 @@ type session struct {
 	active atomic.Int64
 }
 
+type SessionInfo struct {
+	ID            string
+	ActiveStreams int64
+	Peer          TCPPeer
+}
+
+func (p *SessionPool) Sessions() []SessionInfo {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	result := make([]SessionInfo, 0, len(p.sessions))
+	for _, entry := range p.sessions {
+		result = append(result, SessionInfo{ID: entry.id, ActiveStreams: entry.active.Load(), Peer: entry.peer})
+	}
+	return result
+}
+
 // SessionPool selects a peer once per accepted TCP connection.
 type SessionPool struct {
 	mu       sync.Mutex

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -12,6 +13,32 @@ import (
 	"github.com/wsyzxjn/uulink/pkg/api"
 	"github.com/wsyzxjn/uulink/pkg/peer"
 )
+
+func TestRunningStatusRequiresForwardingReady(t *testing.T) {
+	for _, connects := range []bool{false, true} {
+		var events []string
+		onEvent := func(status string, _ error) { events = append(events, status) }
+		err := runWithRelayFallbackContext(context.Background(), peer.TransportRelay, 0, onEvent,
+			func(_ context.Context, _ peer.TransportMode, ready func()) error {
+				if !slices.Equal(events, []string{"starting"}) {
+					t.Fatalf("before readiness: %v", events)
+				}
+				if !connects {
+					return permanent(errors.New("connection failed"))
+				}
+				ready()
+				ready()
+				return nil
+			})
+		want := []string{"starting", "error"}
+		if connects {
+			want = []string{"starting", "running", "stopped"}
+		}
+		if (err == nil) != connects || !slices.Equal(events, want) {
+			t.Fatalf("connects=%t: %v, err=%v; want %v", connects, events, err, want)
+		}
+	}
+}
 
 func TestRecoveryDelayForError(t *testing.T) {
 	rateErr := &api.ResponseError{Code: api.CodeTooFrequent}
