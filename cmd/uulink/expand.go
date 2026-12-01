@@ -21,10 +21,7 @@ import (
 // primary session landed on a relay, which keeps the published share stable and
 // spares the operator from copying a list of share codes between hosts.
 //
-// The exchange runs over TEXT_DATA_CHANNEL, which the official client uses only
-// for a fixed protobuf handshake. Every uulink message is JSON carrying the
-// "uulink" version key, so a frame from an official peer is never mistaken for
-// one of ours and vice versa.
+// Peers exchange expansion messages on their control data channel.
 
 const (
 	expandProtocolVersion = 1
@@ -62,9 +59,6 @@ type expandShare struct {
 	Code string `json:"code"`
 }
 
-// parseExpandMessage decodes a TEXT_DATA_CHANNEL payload. It reports false for
-// anything that is not a uulink control message, including the official
-// client's protobuf handshake.
 func parseExpandMessage(data []byte) (*expandMessage, bool) {
 	if len(data) == 0 || data[0] != '{' {
 		return nil, false
@@ -79,19 +73,19 @@ func parseExpandMessage(data []byte) (*expandMessage, bool) {
 	return &msg, true
 }
 
-// textSender is the half of *peer.Peer the expansion exchange needs, so the
+// controlSender is the half of *peer.Peer the expansion exchange needs, so the
 // protocol can be exercised without a live WebRTC connection.
-type textSender interface {
-	SendText(data []byte) error
+type controlSender interface {
+	SendControl(data []byte) error
 }
 
-func sendExpandMessage(p textSender, msg *expandMessage) error {
+func sendExpandMessage(p controlSender, msg *expandMessage) error {
 	msg.UULink = expandProtocolVersion
 	payload, err := json.Marshal(msg)
 	if err != nil {
 		return fmt.Errorf("encode %s: %w", msg.Type, err)
 	}
-	if err := p.SendText(payload); err != nil {
+	if err := p.SendControl(payload); err != nil {
 		return fmt.Errorf("send %s: %w", msg.Type, err)
 	}
 	return nil
@@ -110,7 +104,7 @@ func newExpandNegotiator() *expandNegotiator {
 	return &expandNegotiator{}
 }
 
-// handle feeds a TEXT_DATA_CHANNEL payload to the negotiator and reports
+// handle feeds a control channel message to the negotiator and reports
 // whether it belonged to the expansion exchange.
 func (n *expandNegotiator) handle(data []byte) bool {
 	msg, ok := parseExpandMessage(data)
@@ -135,11 +129,11 @@ func (n *expandNegotiator) handle(data []byte) bool {
 }
 
 // request asks the peer for extra sessions and returns the offered rooms.
-func (n *expandNegotiator) request(p textSender, extra int) ([]expandShare, error) {
+func (n *expandNegotiator) request(p controlSender, extra int) ([]expandShare, error) {
 	return n.requestContext(context.Background(), p, extra)
 }
 
-func (n *expandNegotiator) requestContext(ctx context.Context, p textSender, extra int) ([]expandShare, error) {
+func (n *expandNegotiator) requestContext(ctx context.Context, p controlSender, extra int) ([]expandShare, error) {
 	n.requestMu.Lock()
 	defer n.requestMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -194,16 +188,13 @@ type expandMinter func(extra int) ([]expandShare, error)
 
 // Requests are replayable. The minter reconciles a bounded set of room slots,
 // so repeated requests repair failed rooms instead of leaking guest identities.
-func serveExpandRequests(p textSender, maxExtra int, mint expandMinter) func([]byte) {
-	var mu sync.Mutex
+func serveExpandRequests(p controlSender, maxExtra int, mint expandMinter) func([]byte) {
 	var previous *expandMessage
 	return func(data []byte) {
 		msg, ok := parseExpandMessage(data)
 		if !ok || msg.Type != expandTypeRequest {
 			return
 		}
-		mu.Lock()
-		defer mu.Unlock()
 		if previous != nil && previous.RequestID == msg.RequestID {
 			_ = sendExpandMessage(p, previous)
 			return
@@ -232,7 +223,7 @@ func serveExpandRequests(p textSender, maxExtra int, mint expandMinter) func([]b
 
 // Every slot keeps its own guest identity across repair attempts. Healthy rooms
 // and their TCP connections remain untouched when another slot is repaired.
-func newExpansionMinter(cfg *auth.Config, tun *tunnel.Tunnel, pool *tunnel.AdaptiveSessionPool, set *sessionSet, options guestShareOptions, policy tunnel.SecurityPolicy) expandMinter {
+func newExpansionMinter(cfg *auth.Config, tun *tunnel.Tunnel, pool *tunnel.SessionPool, set *sessionSet, options guestShareOptions, policy tunnel.SecurityPolicy) expandMinter {
 	type slot struct {
 		config auth.Config
 		rt     *sessionRuntime
@@ -322,7 +313,7 @@ func newExpansionMinter(cfg *auth.Config, tun *tunnel.Tunnel, pool *tunnel.Adapt
 
 // maintainControllerPool is the sole repair coordinator. It retries partial
 // expansion with capped backoff and never rejoins an already healthy room.
-func maintainControllerPool(client *api.Client, cfg *auth.Config, n *expandNegotiator, p *peer.Peer, tun *tunnel.Tunnel, pool *tunnel.AdaptiveSessionPool, set *sessionSet, target int, mode peer.TransportMode, p2pTimeout time.Duration, policy tunnel.SecurityPolicy) error {
+func maintainControllerPool(client *api.Client, cfg *auth.Config, n *expandNegotiator, p *peer.Peer, tun *tunnel.Tunnel, pool *tunnel.SessionPool, set *sessionSet, target int, mode peer.TransportMode, p2pTimeout time.Duration, policy tunnel.SecurityPolicy) error {
 	if !set.begin() {
 		return nil
 	}
@@ -339,14 +330,14 @@ func maintainControllerPool(client *api.Client, cfg *auth.Config, n *expandNegot
 			default:
 			}
 		}
-		before := pool.Pool().SessionCount()
+		before := pool.SessionCount()
 		if before >= target {
 			return nil
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-p.TextChannelOpen():
+		case <-p.ControlReady():
 		case <-time.After(expandChannelTimeout):
 			return fmt.Errorf("control channel readiness timeout")
 		}
@@ -390,7 +381,7 @@ func maintainControllerPool(client *api.Client, cfg *auth.Config, n *expandNegot
 				known[r.share.ID] = r.rt
 			}
 		}
-		count := pool.Pool().SessionCount()
+		count := pool.SessionCount()
 		logging.Infof("[expand] pool ready: %d/%d session(s)", count, target)
 		if count < target {
 			if count > before {

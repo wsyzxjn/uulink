@@ -25,10 +25,7 @@ var DefaultConfigURL string
 // Protocol experiments are compiled in with -tags experiments, which also
 // registers their flags on the controller commands (see experiments.go). In a
 // normal build these stay false and the flags do not exist.
-var (
-	experimentPCKSweep = new(bool)
-	experimentMixKCP   = new(bool)
-)
+var experimentMixKCP bool
 
 // debugUsagePrefix marks a flag as a same-host debugging aid. Such flags work
 // in every build but are only listed by -help-debug, so the normal help output

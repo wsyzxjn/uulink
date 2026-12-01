@@ -36,7 +36,6 @@ const DEFAULT_NETWORK_FORM = {
   transportTimeout: '30',
   keepaliveSec: '30',
   udpBufferMB: '4',
-  maxInFlight: '128',
 };
 
 function extractSettingsState(config: ConfigPayload | null, statusLevel?: string) {
@@ -64,7 +63,6 @@ function extractSettingsState(config: ConfigPayload | null, statusLevel?: string
         Math.round((config?.network?.udp_buffer_bytes || 4194304) / (1024 * 1024)),
       ),
     ),
-    maxInFlight: String(config?.network?.max_in_flight || 128),
   };
 }
 
@@ -93,7 +91,6 @@ export function SettingsView({
   const [transportTimeout, setTransportTimeout] = useState(baseline.transportTimeout);
   const [keepaliveSec, setKeepaliveSec] = useState(baseline.keepaliveSec);
   const [udpBufferMB, setUdpBufferMB] = useState(baseline.udpBufferMB);
-  const [maxInFlight, setMaxInFlight] = useState(baseline.maxInFlight);
   const [saving, setSaving] = useState(false);
 
   const resetForm = useCallback(() => {
@@ -107,7 +104,6 @@ export function SettingsView({
     setTransportTimeout(baseline.transportTimeout);
     setKeepaliveSec(baseline.keepaliveSec);
     setUdpBufferMB(baseline.udpBufferMB);
-    setMaxInFlight(baseline.maxInFlight);
   }, [baseline]);
 
   useEffect(() => {
@@ -125,8 +121,7 @@ export function SettingsView({
         apiTimeout !== baseline.apiTimeout ||
         transportTimeout !== baseline.transportTimeout ||
         keepaliveSec !== baseline.keepaliveSec ||
-        udpBufferMB !== baseline.udpBufferMB ||
-        maxInFlight !== baseline.maxInFlight),
+        udpBufferMB !== baseline.udpBufferMB),
   );
 
   useEffect(() => {
@@ -139,7 +134,6 @@ export function SettingsView({
     setTransportTimeout(DEFAULT_NETWORK_FORM.transportTimeout);
     setKeepaliveSec(DEFAULT_NETWORK_FORM.keepaliveSec);
     setUdpBufferMB(DEFAULT_NETWORK_FORM.udpBufferMB);
-    setMaxInFlight(DEFAULT_NETWORK_FORM.maxInFlight);
     toast.info({ title: '已填充推荐网络默认值', description: '点击“保存设置”写入 config.json。' });
   };
 
@@ -162,7 +156,6 @@ export function SettingsView({
           transport_timeout_seconds: Math.max(5, Number(transportTimeout) || 30),
           keepalive_seconds: Math.max(5, Number(keepaliveSec) || 30),
           udp_buffer_bytes: udpBytes,
-          max_in_flight: Math.max(16, Number(maxInFlight) || 128),
         },
       });
     } finally {
@@ -457,18 +450,6 @@ export function SettingsView({
                     />
                   </div>
 
-                  <div className="field">
-                    <label className="field-label">
-                      最大在途包 <code>max_in_flight</code>
-                    </label>
-                    <UUInput
-                      type="number"
-                      value={maxInFlight}
-                      onChange={(event) => setMaxInFlight(event.target.value)}
-                      className="font-mono-code"
-                      aria-label="最大并发在途包"
-                    />
-                  </div>
                 </div>
 
                 <div className="mt-4 flex justify-end">

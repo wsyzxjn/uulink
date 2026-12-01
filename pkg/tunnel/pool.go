@@ -1,352 +1,91 @@
 package tunnel
 
 import (
-	"errors"
-	"strings"
+	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 
+	"github.com/pion/datachannel"
 	"github.com/wsyzxjn/uulink/pkg/logging"
-	"github.com/wsyzxjn/uulink/pkg/proto/gvpb"
 )
 
-// Session is one independent WebRTC data path, typically backed by its own
-// TURN allocation.
-type Session interface {
-	ID() string
-	SendFrame(msg []byte) error
-	Close() error
+type TCPPeer interface {
+	OpenTCP(context.Context) (datachannel.ReadWriteCloserDeadliner, error)
+	OnTCP(func(datachannel.ReadWriteCloserDeadliner))
 }
 
-// DispatchPolicy selects the session for a new stream. All later DATA and FIN
-// frames of that stream stay on the chosen session, which preserves in-order
-// delivery without any reassembly.
-type DispatchPolicy int
-
-const (
-	// PolicyStreamRoundRobin assigns each new stream to the next session.
-	PolicyStreamRoundRobin DispatchPolicy = iota
-	// PolicyStreamLeastLoaded assigns each new stream to the session with the
-	// fewest active streams.
-	PolicyStreamLeastLoaded
-)
-
-// SimpleSession adapts a FrameSender and an optional close function to Session.
-type SimpleSession struct {
+type session struct {
 	id     string
-	sender FrameSender
-	closer func() error
+	peer   TCPPeer
+	ctx    context.Context
+	cancel context.CancelFunc
+	active atomic.Int64
 }
 
-// NewSimpleSession constructs a Session from a FrameSender. closer may be nil
-// when the caller owns the underlying connection's lifetime.
-func NewSimpleSession(id string, sender FrameSender, closer func() error) *SimpleSession {
-	return &SimpleSession{id: id, sender: sender, closer: closer}
-}
-
-// ID returns the session identifier.
-func (s *SimpleSession) ID() string { return s.id }
-
-// SendFrame sends a protobuf wire-format message through the session.
-func (s *SimpleSession) SendFrame(msg []byte) error { return s.sender.SendFrame(msg) }
-
-// Close terminates the session.
-func (s *SimpleSession) Close() error {
-	if s.closer != nil {
-		return s.closer()
-	}
-	return nil
-}
-
-// SessionPool multiplexes tunnel streams over several sessions so a pooled
-// deployment is not limited by a single TURN allocation's rate cap.
+// SessionPool selects a peer once per accepted TCP connection.
 type SessionPool struct {
-	mu           sync.RWMutex
-	sessions     []Session
-	policy       DispatchPolicy
-	rrIndex      atomic.Uint64
-	streamMap    sync.Map // stream key -> Session
-	activeCounts map[string]*int64
-	closed       bool
+	mu       sync.Mutex
+	sessions []*session
+	target   int
+	expand   func(int) error
+	mode     string
 }
 
-// NewSessionPool creates an empty pool with the given dispatch policy.
-func NewSessionPool(policy DispatchPolicy) *SessionPool {
-	return &SessionPool{
-		policy:       policy,
-		activeCounts: make(map[string]*int64),
-	}
+func NewSessionPool(target int, expand func(int) error) *SessionPool {
+	return &SessionPool{target: target, expand: expand}
 }
 
-// AddSession registers a session. Duplicate IDs and nil sessions are ignored.
-func (p *SessionPool) AddSession(s Session) {
-	if s == nil {
-		return
-	}
+func (p *SessionPool) acquire() *session {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed {
-		return
+	var best *session
+	for _, s := range p.sessions {
+		if best == nil || s.active.Load() < best.active.Load() {
+			best = s
+		}
 	}
-	for _, existing := range p.sessions {
-		if existing.ID() == s.ID() {
+	if best != nil {
+		best.active.Add(1)
+	}
+	return best
+}
+
+func (p *SessionPool) RemoveSession(id string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i, s := range p.sessions {
+		if s.id == id {
+			p.sessions = slices.Delete(p.sessions, i, i+1)
+			s.cancel()
 			return
 		}
 	}
-	p.sessions = append(p.sessions, s)
-	if _, ok := p.activeCounts[s.ID()]; !ok {
-		var count int64
-		p.activeCounts[s.ID()] = &count
-	}
-	logging.Infof("[pool] session %s added; active sessions: %d", s.ID(), len(p.sessions))
 }
 
-// StreamRef identifies a TCP stream whose transport was lost.
-type StreamRef struct{ RuleID, StreamID string }
-
-// RemoveSession excludes a failed path and returns its streams for local close.
-// Callers use a unique session ID for every connection incarnation.
-func (p *SessionPool) RemoveSession(id string) []StreamRef {
+func (p *SessionPool) SessionCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	kept := p.sessions[:0]
-	for _, s := range p.sessions {
-		if s.ID() != id {
-			kept = append(kept, s)
-		}
-	}
-	p.sessions = kept
-	delete(p.activeCounts, id)
-	var refs []StreamRef
-	p.streamMap.Range(func(key, value any) bool {
-		if value.(Session).ID() == id {
-			p.streamMap.Delete(key)
-			rule, stream, _ := strings.Cut(key.(string), "\x00")
-			refs = append(refs, StreamRef{rule, stream})
-		}
-		return true
-	})
-	return refs
-}
-
-func (p *SessionPool) HasSession(id string) bool {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	for _, s := range p.sessions {
-		if s.ID() == id {
-			return true
-		}
-	}
-	return false
-}
-
-// SessionCount returns the number of registered sessions.
-func (p *SessionPool) SessionCount() int {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
 	return len(p.sessions)
 }
 
-// BindStream pins an existing stream to a session. The controlled side uses it
-// so replies leave through the session the CONNECT arrived on.
-func (p *SessionPool) BindStream(ruleID, streamID string, s Session) {
-	if ruleID == "" || streamID == "" || s == nil {
-		return
-	}
+func (p *SessionPool) CurrentMode() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	count := p.activeCounts[s.ID()]
-	if p.closed || count == nil {
-		return
-	}
-	if _, loaded := p.streamMap.LoadOrStore(streamKey(ruleID, streamID), s); !loaded {
-		atomic.AddInt64(count, 1)
-	}
+	return p.mode
 }
 
-// SelectSession returns the session bound to the stream, choosing and binding
-// one according to the dispatch policy when the stream is new.
-func (p *SessionPool) SelectSession(ruleID, streamID string) (Session, error) {
+func (p *SessionPool) OnModeDetected(mode string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	key := streamKey(ruleID, streamID)
-	if existing, ok := p.streamMap.Load(key); ok {
-		return existing.(Session), nil
-	}
-
-	if len(p.sessions) == 0 {
-		return nil, errors.New("no active sessions available in pool")
-	}
-
-	var chosen Session
-	switch p.policy {
-	case PolicyStreamLeastLoaded:
-		minCount := int64(-1)
-		for _, s := range p.sessions {
-			var count int64
-			if ptr := p.activeCounts[s.ID()]; ptr != nil {
-				count = atomic.LoadInt64(ptr)
+	p.mode = mode
+	if mode == "relay" && p.target > 1 && p.expand != nil {
+		expand := p.expand
+		p.expand = nil
+		go func() {
+			if err := expand(p.target); err != nil {
+				logging.Errorf("[pool] expansion: %v", err)
 			}
-			if minCount < 0 || count < minCount {
-				minCount = count
-				chosen = s
-			}
-		}
-	default:
-		idx := p.rrIndex.Add(1) - 1
-		chosen = p.sessions[idx%uint64(len(p.sessions))]
+		}()
 	}
-
-	if actual, loaded := p.streamMap.LoadOrStore(key, chosen); loaded {
-		return actual.(Session), nil
-	}
-	if count := p.activeCounts[chosen.ID()]; count != nil {
-		atomic.AddInt64(count, 1)
-	}
-	return chosen, nil
-}
-
-// ReleaseStream drops the stream binding once the stream has finished. It
-// implements StreamReleaser, so Tunnel calls it after the last frame of a
-// stream (including a rejected CONNECT) has been sent.
-func (p *SessionPool) ReleaseStream(ruleID, streamID string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	val, loaded := p.streamMap.LoadAndDelete(streamKey(ruleID, streamID))
-	if !loaded {
-		return
-	}
-	if count := p.activeCounts[val.(Session).ID()]; count != nil {
-		atomic.AddInt64(count, -1)
-	}
-}
-
-// SendFrame implements FrameSender by decoding the routing keys from the wire
-// bytes. Tunnel uses SendRoutedFrame instead, which skips the decode.
-func (p *SessionPool) SendFrame(msg []byte) error {
-	frame := decodeFrameForTunnel(msg)
-	if frame == nil {
-		return errors.New("pool: frame is not a port mapping message")
-	}
-	return p.SendRoutedFrame(frame.RuleID, frame.StreamID, frame.Type, msg)
-}
-
-// SendRoutedFrame implements RoutedFrameSender: a CONNECT picks and binds the
-// session for its stream, every later frame follows that binding. The binding
-// lives until the tunnel calls ReleaseStream, because DATA_ACK frames for the
-// peer's data still have to be sent after this side's FIN.
-func (p *SessionPool) SendRoutedFrame(ruleID, streamID string, frameType gvpb.FrameType, msg []byte) error {
-	var session Session
-	if frameType == gvpb.TypeConnect {
-		var err error
-		session, err = p.SelectSession(ruleID, streamID)
-		if err != nil {
-			return err
-		}
-	} else {
-		bound, ok := p.streamMap.Load(streamKey(ruleID, streamID))
-		if !ok {
-			return errors.New("stream transport no longer exists")
-		}
-		session = bound.(Session)
-	}
-	return session.SendFrame(msg)
-}
-
-// Close terminates all sessions and empties the pool.
-func (p *SessionPool) Close() error {
-	p.mu.Lock()
-	p.closed = true
-	sessions := p.sessions
-	p.sessions = nil
-	p.activeCounts = make(map[string]*int64)
-	p.streamMap.Clear()
-	p.mu.Unlock()
-	var errs []error
-	for _, s := range sessions {
-		if err := s.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// AdaptiveSessionPool keeps a single session on a direct connection and, once
-// a relayed connection is detected, asks expandFn to grow the pool to
-// targetSessions. Without expandFn it only records the detected mode.
-type AdaptiveSessionPool struct {
-	mu             sync.Mutex
-	pool           *SessionPool
-	targetSessions int
-	mode           string
-	expanding      bool
-	expandFn       func(target int) error
-}
-
-// NewAdaptiveSessionPool constructs an adaptive pool controller. A target of
-// zero or less selects the single-session default.
-func NewAdaptiveSessionPool(targetSessions int, policy DispatchPolicy, expandFn func(target int) error) *AdaptiveSessionPool {
-	if targetSessions <= 0 {
-		targetSessions = 1
-	}
-	return &AdaptiveSessionPool{
-		pool:           NewSessionPool(policy),
-		targetSessions: targetSessions,
-		expandFn:       expandFn,
-	}
-}
-
-// Pool returns the underlying SessionPool.
-func (a *AdaptiveSessionPool) Pool() *SessionPool { return a.pool }
-
-// CurrentMode returns the last detected candidate pair mode ("direct",
-// "relay", or "" before detection).
-func (a *AdaptiveSessionPool) CurrentMode() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.mode
-}
-
-// OnModeDetected reacts to the selected ICE candidate pair mode.
-func (a *AdaptiveSessionPool) OnModeDetected(mode string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.mode = mode
-
-	switch mode {
-	case "direct":
-		logging.Infof("[adaptive-pool] direct connection active; single session maintained")
-	case "relay":
-		switch {
-		case a.targetSessions <= 1:
-			logging.Infof("[adaptive-pool] relay connection active; pooling disabled (sessions=1)")
-		case a.expandFn == nil:
-			logging.Infof("[adaptive-pool] relay connection active; continuing with %d session(s)", a.pool.SessionCount())
-		case a.expanding:
-		default:
-			a.expanding = true
-			logging.Infof("[adaptive-pool] relay connection detected; expanding pool to %d sessions", a.targetSessions)
-			go func() {
-				if err := a.expandFn(a.targetSessions); err != nil {
-					logging.Errorf("[adaptive-pool] expansion error: %v", err)
-				}
-			}()
-		}
-	}
-}
-
-// Close terminates every pooled session.
-func (a *AdaptiveSessionPool) Close() error { return a.pool.Close() }
-
-// SendFrame implements FrameSender by routing through the underlying pool.
-func (a *AdaptiveSessionPool) SendFrame(msg []byte) error { return a.pool.SendFrame(msg) }
-
-// SendRoutedFrame implements RoutedFrameSender through the underlying pool.
-func (a *AdaptiveSessionPool) SendRoutedFrame(ruleID, streamID string, frameType gvpb.FrameType, msg []byte) error {
-	return a.pool.SendRoutedFrame(ruleID, streamID, frameType, msg)
-}
-
-// ReleaseStream implements StreamReleaser through the underlying pool.
-func (a *AdaptiveSessionPool) ReleaseStream(ruleID, streamID string) {
-	a.pool.ReleaseStream(ruleID, streamID)
 }

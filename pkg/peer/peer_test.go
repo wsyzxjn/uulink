@@ -1,26 +1,11 @@
 package peer
 
 import (
-	"bytes"
-	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"testing"
 
-	"github.com/wsyzxjn/uulink/pkg/proto/gvpb"
 	"github.com/wsyzxjn/uulink/pkg/signaling"
 )
-
-func TestControlEchoRejectsMalformedLengths(t *testing.T) {
-	for _, data := range [][]byte{
-		binary.AppendUvarint([]byte{0x08, 0x01, 0x1a}, ^uint64(0)),
-		append([]byte{0x08, 0x01, 0x1a}, bytes.Repeat([]byte{0xff}, 10)...),
-	} {
-		if _, _, ok := parseControlEcho(data); ok {
-			t.Fatal("accepted malformed control echo")
-		}
-	}
-}
 
 func TestControlledOfferFailureLeavesPeerReadyForNextOffer(t *testing.T) {
 	p := &Peer{controlledReady: make(chan struct{}), statsDone: make(chan struct{})}
@@ -58,68 +43,69 @@ func TestControlledOfferFailureLeavesPeerReadyForNextOffer(t *testing.T) {
 	}
 }
 
-func TestStructuredConnectOptionsUsesPerPeerIdentity(t *testing.T) {
-	capability := mustHex("08061003180320022801300238024003480150015801")
-	encoded := gvpb.ConnectOptions("long-device-id-beyond-sixteen-characters", "5.2.1", capability)
-	if device, ok := pbBytes(encoded, 9); !ok || string(device) != "long-device-id-beyond-sixteen-characters" {
-		t.Fatal("device identity not encoded")
+func TestControlErrorFormattingAndReasons(t *testing.T) {
+	reasons := map[int]string{
+		CodeControlSelf:                "control self",
+		CodeControlAcquireLock:         "control acquire lock",
+		CodeAlreadyControlled:          "already controlled",
+		CodeControlDisconnected:        "control disconnected",
+		CodeControlModifiedCount:       "control modified count",
+		CodeControlAuthorizeDenied:     "control authorize denied",
+		CodeMultiChannelDenied:         "multi channel denied",
+		CodeInternationalConnectDenied: "international connect denied",
+		999999:                         "",
 	}
-	if version, ok := pbBytes(encoded, 12); !ok || string(version) != "5.2.1" {
-		t.Fatal("version not encoded")
-	}
-	if cap, ok := pbBytes(encoded, 11); !ok || !bytes.Equal(cap, capability) {
-		t.Fatal("capability not encoded")
-	}
-	other := gvpb.ConnectOptions("another-device", "5.2.2", nil)
-	if bytes.Contains(other, capability) {
-		t.Fatal("capability override leaked into another peer")
-	}
-}
-
-func mustHex(s string) []byte {
-	b, err := hex.DecodeString(s)
-	if err != nil {
-		panic(err)
-	}
-	return b
-}
-
-func TestHandshakeCarriesCurrentSequenceAndTimestamp(t *testing.T) {
-	for _, seq := range []uint64{0, 1, 2, 19} {
-		frame := gvpb.ControlHandshake(seq, 1790500000, nil)
-		timestamp, ok := pbVarint(frame, 2)
-		if !ok || timestamp != 1790500000 {
-			t.Fatal("captured timestamp remained")
-		}
-		got, _ := pbVarint(frame, 1)
-		if got != seq {
-			t.Fatalf("seq %d, want %d", got, seq)
+	for code, want := range reasons {
+		if got := ControlErrorReason(code); got != want {
+			t.Errorf("ControlErrorReason(%d) = %q, want %q", code, got, want)
 		}
 	}
-	frame := gvpb.TextHandshake(20, 1790500001)
-	if ts, _ := pbVarint(frame, 2); ts != 1790500001 {
-		t.Fatal("text timestamp not updated")
+
+	cases := []struct {
+		name string
+		err  ControlError
+		want string
+	}{
+		{
+			name: "known code without server message",
+			err:  ControlError{Code: CodeInternationalConnectDenied},
+			want: "control rejected, code 900006 (international connect denied)",
+		},
+		{
+			name: "known code with server message",
+			err:  ControlError{Code: CodeInternationalConnectDenied, Message: "SVIP required"},
+			want: "control rejected, code 900006 (international connect denied): SVIP required",
+		},
+		{
+			name: "known code with duplicate server message",
+			err:  ControlError{Code: CodeAlreadyControlled, Message: " already controlled "},
+			want: "control rejected, code 900001 (already controlled)",
+		},
+		{
+			name: "unknown code with server message",
+			err:  ControlError{Code: 900099, Message: "custom reason"},
+			want: "control rejected, code 900099: custom reason",
+		},
+		{
+			name: "unknown code without server message",
+			err:  ControlError{Code: 900099},
+			want: "control rejected, code 900099",
+		},
+	}
+	for _, tc := range cases {
+		if got := tc.err.Error(); got != tc.want {
+			t.Errorf("%s: Error() = %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }
 
-func TestParseControlEchoUsesOuterMessageSeqAndRemoteFeatureFlags(t *testing.T) {
-	inner := appendPBVarintField(nil, 1, 1)
-	inner = appendPBBytesField(inner, 2, []byte(`{"seq":99}`))
-	remoteFeatureFlags := mustHex("08061003180320022801300238024003480150015801")
-	inner = appendPBBytesField(inner, 4, remoteFeatureFlags)
-
-	frame := appendPBVarintField(nil, 1, 287)
-	frame = appendPBVarintField(frame, 2, 1788020417755)
-	frame = appendPBBytesField(frame, 3, inner)
-
-	seq, featureFlags, ok := parseControlEcho(frame)
-	if !ok {
-		t.Fatal("expected handshake frame to parse")
+func TestControlAckDataUnmarshalMsg(t *testing.T) {
+	raw := []byte(`{"code":900006,"msg":"cross-border control denied"}`)
+	var ack ControlAckData
+	if err := json.Unmarshal(raw, &ack); err != nil {
+		t.Fatalf("json.Unmarshal failed: %v", err)
 	}
-	if seq != 287 {
-		t.Fatalf("seq = %d, want outer message seq 287", seq)
-	}
-	if string(featureFlags) != string(remoteFeatureFlags) {
-		t.Fatalf("feature flags = %x, want remote feature flags %x", featureFlags, remoteFeatureFlags)
+	if ack.Code != CodeInternationalConnectDenied || ack.Msg != "cross-border control denied" {
+		t.Fatalf("ack = %+v, want code=%d msg=%q", ack, CodeInternationalConnectDenied, "cross-border control denied")
 	}
 }

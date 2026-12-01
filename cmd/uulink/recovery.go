@@ -14,7 +14,6 @@ import (
 	"github.com/wsyzxjn/uulink/pkg/api"
 	"github.com/wsyzxjn/uulink/pkg/logging"
 	"github.com/wsyzxjn/uulink/pkg/peer"
-	"github.com/wsyzxjn/uulink/pkg/tunnel"
 )
 
 var sessionGeneration atomic.Uint64
@@ -77,6 +76,25 @@ func recoveryDelayForError(err error, attempt int) time.Duration {
 			idx := min(attempt, len(delays)-1)
 			base := delays[idx]
 			return base + time.Duration(rand.Int64N(int64(10*time.Second)+1))
+		}
+	}
+	var controlErr *peer.ControlError
+	if errors.As(err, &controlErr) {
+		switch controlErr.Code {
+		case peer.CodeInternationalConnectDenied:
+			// Cross-border control requires SVIP or a matching network region.
+			// Back off up to 15 minutes so daemons stop hammering signaling
+			// while still recovering automatically if SVIP or routing changes.
+			delays := [...]time.Duration{
+				1 * time.Minute,
+				2 * time.Minute,
+				5 * time.Minute,
+				10 * time.Minute,
+				15 * time.Minute,
+			}
+			idx := min(attempt, len(delays)-1)
+			base := delays[idx]
+			return base + time.Duration(rand.Int64N(int64(15*time.Second)+1))
 		}
 	}
 	return recoveryDelay(attempt)
@@ -256,7 +274,7 @@ func lostTransport(p *peer.Peer, since *time.Time, now time.Time) bool {
 	return false
 }
 
-func monitorSession(set *sessionSet, rt *sessionRuntime, tun *tunnel.Tunnel, pool *tunnel.SessionPool) {
+func monitorSession(set *sessionSet, rt *sessionRuntime) {
 	go func() {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()

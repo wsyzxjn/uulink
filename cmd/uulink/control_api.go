@@ -108,21 +108,29 @@ func resolveDashboardToken(configToken, envToken string) (token string, generate
 	return base64.RawURLEncoding.EncodeToString(raw[:]), true, nil
 }
 
+func ensureControlAPIToken(configPath string, cfg *auth.Config) (token string, generated bool, err error) {
+	token, generated, err = resolveDashboardToken(cfg.API.Token, os.Getenv("UULINK_API_TOKEN"))
+	if err != nil {
+		return "", false, err
+	}
+	if generated && configPath != "" {
+		cfg.API.Token = token
+		if err := auth.SaveConfigFile(configPath, cfg); err != nil {
+			return "", false, fmt.Errorf("persist generated api token to %s: %w", configPath, err)
+		}
+	}
+	return token, generated, nil
+}
+
 // startControlAPIIfEnabled starts the HTTP control API when cfg.API.Enabled is true.
 // When disabled (the default), it returns a no-op cleanup function and starts nothing.
 func startControlAPIIfEnabled(configPath string, cfg *auth.Config) (*dashboardServer, func(), error) {
 	if cfg == nil || !cfg.API.Enabled {
 		return nil, func() {}, nil
 	}
-	token, generated, err := resolveDashboardToken(cfg.API.Token, os.Getenv("UULINK_API_TOKEN"))
+	token, generated, err := ensureControlAPIToken(configPath, cfg)
 	if err != nil {
 		return nil, nil, err
-	}
-	if generated && configPath != "" {
-		cfg.API.Token = token
-		if err := auth.SaveConfigFile(configPath, cfg); err != nil {
-			return nil, nil, fmt.Errorf("persist generated api token to %s: %w", configPath, err)
-		}
 	}
 	listenAddr := strings.TrimSpace(firstNonEmpty(cfg.API.Listen, defaultAPIListen))
 	ln, err := net.Listen("tcp", listenAddr)

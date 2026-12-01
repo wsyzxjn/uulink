@@ -35,6 +35,20 @@ func TestRecoveryDelayForError(t *testing.T) {
 		}
 	}
 
+	intlErr := fmt.Errorf("control handshake: %w", &peer.ControlError{
+		Code:    peer.CodeInternationalConnectDenied,
+		Message: "SVIP required",
+	})
+	for attempt := range 6 {
+		delay := recoveryDelayForError(intlErr, attempt)
+		if delay < time.Minute {
+			t.Errorf("attempt %d international connect denied delay = %v, want >= 1m", attempt, delay)
+		}
+	}
+	if delay := recoveryDelayForError(intlErr, 4); delay < 15*time.Minute {
+		t.Errorf("max international connect denied delay = %v, want >= 15m", delay)
+	}
+
 	genericErr := errors.New("network timeout")
 	d0 := recoveryDelayForError(genericErr, 0)
 	if d0 < time.Second || d0 > 2*time.Second {

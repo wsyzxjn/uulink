@@ -24,18 +24,10 @@ type Network struct {
 	SCTPReceiveBufferBytes   int      `json:"sctp_receive_buffer_bytes,omitempty"`
 	SCTPMinCwndBytes         int      `json:"sctp_min_cwnd_bytes,omitempty"`
 	SCTPRTOMaxMS             int      `json:"sctp_rto_max_ms,omitempty"`
-	FileBufferBytes          int      `json:"file_buffer_bytes,omitempty"`
-	FileBufferWaitSeconds    int      `json:"file_buffer_wait_seconds,omitempty"`
-	MaxInFlight              int      `json:"max_in_flight,omitempty"`
 	SessionLimit             int      `json:"session_limit,omitempty"`
 }
 
 const (
-	DefaultMaxInFlight = 128
-	// MaxInFlightLimit is the largest accepted max_in_flight. The window is
-	// never negotiated, so a receiver accepts up to this many unacknowledged
-	// DATA frames per stream from any peer.
-	MaxInFlightLimit    = 4096
 	DefaultSessionLimit = 16
 	// HardSessionLimit is a resource guard, including untrusted expansion requests.
 	HardSessionLimit = 64
@@ -59,9 +51,6 @@ func (n Network) Resolve() (Network, error) {
 		{"sctp_receive_buffer_bytes", &n.SCTPReceiveBufferBytes, 4 << 20, 64 << 20},
 		{"sctp_min_cwnd_bytes", &n.SCTPMinCwndBytes, 128 << 10, 16 << 20},
 		{"sctp_rto_max_ms", &n.SCTPRTOMaxMS, 1500, 60000},
-		{"file_buffer_bytes", &n.FileBufferBytes, 8 << 20, 64 << 20},
-		{"file_buffer_wait_seconds", &n.FileBufferWaitSeconds, 30, 3600},
-		{"max_in_flight", &n.MaxInFlight, DefaultMaxInFlight, MaxInFlightLimit},
 		{"session_limit", &n.SessionLimit, DefaultSessionLimit, HardSessionLimit},
 	} {
 		if *field.value < 0 || *field.value > field.maximum {
@@ -70,9 +59,6 @@ func (n Network) Resolve() (Network, error) {
 		if *field.value == 0 {
 			*field.value = field.fallback
 		}
-	}
-	if n.FileBufferBytes < 64<<10 {
-		return Network{}, fmt.Errorf("network.file_buffer_bytes must be at least 65536")
 	}
 	if n.STUNServers != nil {
 		n.STUNServers = append([]string{}, n.STUNServers...)

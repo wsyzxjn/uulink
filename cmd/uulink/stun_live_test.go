@@ -43,9 +43,11 @@ func TestLiveControlledSTUN(t *testing.T) {
 	if err := guestCfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	pool := tunnel.NewAdaptiveSessionPool(1, tunnel.PolicyStreamLeastLoaded, nil)
-	defer pool.Close()
-	tun := tunnel.NewTunnelWithRules(nil, pool)
+	pool := tunnel.NewSessionPool(1, nil)
+	tun, err := tunnel.NewTunnelWithSettings(nil, pool, cfg.Network)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer tun.Stop()
 	set := newSessionSet(ctx)
 	defer set.closeAll()

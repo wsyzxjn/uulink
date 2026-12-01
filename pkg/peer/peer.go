@@ -13,7 +13,6 @@ package peer
 import (
 	"bytes"
 	"compress/gzip"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -21,10 +20,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/pion/datachannel"
 	"github.com/pion/transport/v4"
 	"github.com/pion/transport/v4/stdnet"
 	"github.com/pion/webrtc/v4"
@@ -35,18 +34,74 @@ import (
 	"github.com/wsyzxjn/uulink/pkg/signaling"
 )
 
-// Data channel labels used by UU Remote (from libstreamer.dylib).
+// Signaling control ACK error codes mapped from UU Remote's libstreamer.
 const (
-	LabelStreamer = "STREAMER_DATA_CHANNEL"
-	LabelControl  = "CONTROL_DATA_CHANNEL"
-	LabelFile     = "FILE_DATA_CHANNEL"
-	LabelBinary   = "BINARY_DATA_CHANNEL"
-	LabelText     = "TEXT_DATA_CHANNEL"
+	CodeControlSelf                = 100001
+	CodeControlAcquireLock         = 100002
+	CodeAlreadyControlled          = 900001
+	CodeControlDisconnected        = 900002
+	CodeControlModifiedCount       = 900003
+	CodeControlAuthorizeDenied     = 900004
+	CodeMultiChannelDenied         = 900005
+	CodeInternationalConnectDenied = 900006
 )
+
+// ControlErrorReason returns the official libstreamer reason label for a known
+// signaling control ACK error code, or empty string if the code is unknown.
+func ControlErrorReason(code int) string {
+	switch code {
+	case CodeControlSelf:
+		return "control self"
+	case CodeControlAcquireLock:
+		return "control acquire lock"
+	case CodeAlreadyControlled:
+		return "already controlled"
+	case CodeControlDisconnected:
+		return "control disconnected"
+	case CodeControlModifiedCount:
+		return "control modified count"
+	case CodeControlAuthorizeDenied:
+		return "control authorize denied"
+	case CodeMultiChannelDenied:
+		return "multi channel denied"
+	case CodeInternationalConnectDenied:
+		return "international connect denied"
+	default:
+		return ""
+	}
+}
+
+// ControlError is returned when the signaling gateway rejects a control
+// handshake with a non-zero ACK code.
+type ControlError struct {
+	Code    int
+	Message string
+}
+
+// Reason returns the mapped reason label for the error code, if known.
+func (e *ControlError) Reason() string {
+	return ControlErrorReason(e.Code)
+}
+
+func (e *ControlError) Error() string {
+	reason := e.Reason()
+	msg := strings.TrimSpace(e.Message)
+	switch {
+	case reason != "" && msg != "" && msg != reason:
+		return fmt.Sprintf("control rejected, code %d (%s): %s", e.Code, reason, msg)
+	case reason != "":
+		return fmt.Sprintf("control rejected, code %d (%s)", e.Code, reason)
+	case msg != "":
+		return fmt.Sprintf("control rejected, code %d: %s", e.Code, msg)
+	default:
+		return fmt.Sprintf("control rejected, code %d", e.Code)
+	}
+}
 
 // ControlAckData is the server's response to the control event.
 type ControlAckData struct {
 	Code       int    `json:"code"`
+	Msg        string `json:"msg,omitempty"`
 	ClientID   string `json:"client_id"`
 	IceID      string `json:"ice_id"`
 	ForceRelay bool   `json:"force_relay"`
@@ -85,16 +140,12 @@ type Config struct {
 	// offer to this file and wait for SDPAnswerFile instead of using soac.
 	SDPOfferFile  string
 	SDPAnswerFile string
-	OnBinaryData  func(data []byte)
-	OnSignalData  func(data []byte) // pb channel messages (port mapping frames)
-	OnICEState    func(state string)
 }
 
 // Peer manages the UU Remote WebRTC session as controller.
 type Peer struct {
 	capability             []byte
 	network                settings.Network
-	controlSeq             atomic.Uint64
 	sig                    *signaling.Client
 	appControlID           string
 	iceID                  string
@@ -107,22 +158,15 @@ type Peer struct {
 	versionName            string
 	effectiveTransportMode TransportMode
 	pc                     *webrtc.PeerConnection
-	binaryDC               *webrtc.DataChannel
-	controlDC              *webrtc.DataChannel
-	textDC                 *webrtc.DataChannel
-	onTextMessage          func([]byte)
-	pendingText            [][]byte
-	textOpen               chan struct{}
-	textOpenOnce           sync.Once
-	fileDC                 *webrtc.DataChannel
+	control                datachannel.ReadWriteCloserDeadliner
+	controlReady           chan struct{}
+	controlHandler         func([]byte)
+	controlHandlerReady    chan struct{}
+	tcpHandler             func(datachannel.ReadWriteCloserDeadliner)
+	tcpHandlerReady        chan struct{}
 	mu                     sync.Mutex
-	onBinaryData           func([]byte)
-	onSignalData           func([]byte)
-	onBinaryOpen           func()
-	onFileOpen             func()
 	onICEConnected         func()
 	onModeChange           func(string)
-	controlEchoOnce        sync.Once
 	remoteCandidates       []string
 	ackCh                  chan *ControlAckData
 	soacMu                 sync.Mutex
@@ -139,7 +183,6 @@ type Peer struct {
 	statsRunning      bool
 	restartRequested  chan struct{}
 	restartOnce       sync.Once
-	fileSendMu        sync.Mutex
 }
 
 type soacEvent struct {
@@ -158,6 +201,18 @@ type soacEvent struct {
 	} `json:"data"`
 }
 
+func newPeer(signal *signaling.Client, network settings.Network) *Peer {
+	return &Peer{
+		sig:                 signal,
+		network:             network,
+		controlReady:        make(chan struct{}),
+		controlHandlerReady: make(chan struct{}),
+		tcpHandlerReady:     make(chan struct{}),
+		restartRequested:    make(chan struct{}),
+		statsDone:           make(chan struct{}),
+	}
+}
+
 // NewController creates a controller peer and initiates the control handshake.
 func NewController(cfg *Config) (*Peer, error) {
 	network, err := cfg.Network.Resolve()
@@ -174,34 +229,17 @@ func NewController(cfg *Config) (*Peer, error) {
 		}
 	}
 
-	p := &Peer{
-		textOpen:         make(chan struct{}),
-		restartRequested: make(chan struct{}),
-		sig:              cfg.Signal,
-		appControlID:     appControlID,
-		sdpOfferFile:     cfg.SDPOfferFile,
-		sdpAnswerFile:    cfg.SDPAnswerFile,
-		transportMode:    cfg.TransportMode,
-		versionName:      identity.VersionName,
-		capability:       append([]byte(nil), cfg.Capability...),
-		network:          network,
-		onBinaryData:     cfg.OnBinaryData,
-		onSignalData:     cfg.OnSignalData,
-		ackCh:            make(chan *ControlAckData, 1),
-		statsDone:        make(chan struct{}),
-	}
+	p := newPeer(cfg.Signal, network)
+	p.appControlID = appControlID
+	p.sdpOfferFile = cfg.SDPOfferFile
+	p.sdpAnswerFile = cfg.SDPAnswerFile
+	p.transportMode = cfg.TransportMode
+	p.versionName = identity.VersionName
+	p.capability = append([]byte(nil), cfg.Capability...)
+	p.ackCh = make(chan *ControlAckData, 1)
 
 	// Register soac handler before starting
 	cfg.Signal.On("soac", p.handleSOAC)
-
-	// Register the pb channel handler (sentProtocolBufferfile / streamerDidReceiveFileData)
-	cfg.Signal.On("sentProtocolBufferfile", func(ev *signaling.Event) {})
-	cfg.Signal.On("streamerDidReceiveFileData", func(ev *signaling.Event) {
-		if p.onSignalData != nil && len(ev.Args) > 0 {
-			// args[0] may be the pb JSON string or object
-			p.onSignalData(ev.Args[0])
-		}
-	})
 
 	// The official controller refreshes the reconnect key before its first
 	// control event. The signaling gateway rejects control with 100001 without
@@ -234,7 +272,7 @@ func NewController(cfg *Config) (*Peer, error) {
 	select {
 	case ack := <-p.ackCh:
 		if ack.Code != 0 {
-			return nil, fmt.Errorf("control rejected, code %d", ack.Code)
+			return nil, &ControlError{Code: ack.Code, Message: ack.Msg}
 		}
 		p.clientID = ack.ClientID
 		p.routingClientID = ack.ClientID
@@ -257,16 +295,8 @@ func NewControlled(cfg *Config) (*Peer, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &Peer{
-		network: network, capability: append([]byte(nil), cfg.Capability...),
-		textOpen:         make(chan struct{}),
-		restartRequested: make(chan struct{}),
-		sig:              cfg.Signal,
-		onBinaryData:     cfg.OnBinaryData,
-		onSignalData:     cfg.OnSignalData,
-		controlledReady:  make(chan struct{}),
-		statsDone:        make(chan struct{}),
-	}
+	p := newPeer(cfg.Signal, network)
+	p.controlledReady = make(chan struct{})
 
 	cfg.Signal.On("be-controlled", p.handleControlledInfo)
 
@@ -283,12 +313,6 @@ func NewControlled(cfg *Config) (*Peer, error) {
 			p.mu.Unlock()
 		}
 	})
-	cfg.Signal.On("streamerDidReceiveFileData", func(ev *signaling.Event) {
-		if p.onSignalData != nil && len(ev.Args) > 0 {
-			p.onSignalData(ev.Args[0])
-		}
-	})
-
 	info, err := cfg.Signal.RequestRoomInfo()
 	if err != nil {
 		return nil, fmt.Errorf("room info: %w", err)
@@ -356,6 +380,9 @@ func (p *Peer) sendControl(deviceID string) error {
 			logging.Debugf("[peer] control ack parse: %v (%s)", err, string(arr[1])[:min(len(string(arr[1])), 100)])
 			return
 		}
+		if data.Code != 0 {
+			logging.Debugf("[peer] control ack rejected: %s", string(arr[1]))
+		}
 		// Only the first ack matters; a duplicate must not block the
 		// signaling read loop.
 		select {
@@ -415,6 +442,8 @@ const sctpCwndCAStep = 32 << 10
 
 func newWebRTCAPI(network settings.Network) *webrtc.API {
 	s := webrtc.SettingEngine{LoggerFactory: newPionLoggerFactory()}
+	s.DetachDataChannels()
+	s.EnableDataChannelBlockWrite(true)
 	s.SetSCTPMaxReceiveBufferSize(uint32(network.SCTPReceiveBufferBytes))
 	s.SetSCTPMinCwnd(uint32(network.SCTPMinCwndBytes))
 	s.SetSCTPCwndCAStep(sctpCwndCAStep)
@@ -471,78 +500,12 @@ func (p *Peer) Connect(iceServers []webrtc.ICEServer) error {
 	pc.SCTP().Transport().ICETransport().OnSelectedCandidatePairChange(func(pair *webrtc.ICECandidatePair) {
 		p.setSelectedCandidatePair(pc, "controller", pair)
 	})
-	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
-		logging.Debugf("[peer] remote data channel: %s", dc.Label())
-		if dc.Label() == LabelBinary {
-			p.mu.Lock()
-			p.binaryDC = dc
-			p.mu.Unlock()
-			p.setupBinaryChannel(dc)
-		}
-	})
-
-	// Create data channels (controller side creates them per DCEP capture)
-	binaryDC, err := pc.CreateDataChannel(LabelBinary, &webrtc.DataChannelInit{})
-	if err != nil {
-		return fmt.Errorf("create binary channel: %w", err)
-	}
-	p.mu.Lock()
-	p.binaryDC = binaryDC
-	p.mu.Unlock()
-	p.setupBinaryChannel(binaryDC)
-
-	controlDC, err := pc.CreateDataChannel(LabelControl, &webrtc.DataChannelInit{})
+	pc.OnDataChannel(p.acceptDataChannel)
+	control, err := pc.CreateDataChannel("control", nil)
 	if err != nil {
 		return fmt.Errorf("create control channel: %w", err)
 	}
-	p.mu.Lock()
-	p.controlDC = controlDC
-	p.mu.Unlock()
-	controlDC.OnOpen(func() {
-		logging.Debugf("[peer] control channel open")
-		p.sendControlHandshake()
-	})
-	controlDC.OnMessage(func(msg webrtc.DataChannelMessage) {
-		p.handleControlEcho(msg.Data)
-	})
-
-	textDC, err := pc.CreateDataChannel(LabelText, &webrtc.DataChannelInit{})
-	if err != nil {
-		return fmt.Errorf("create text channel: %w", err)
-	}
-	p.mu.Lock()
-	p.textDC = textDC
-	p.mu.Unlock()
-	textDC.OnOpen(func() {
-		logging.Debugf("[peer] text channel open")
-		p.markTextOpen()
-	})
-	textDC.OnMessage(func(msg webrtc.DataChannelMessage) {
-		p.handleTextMessage(msg.Data)
-	})
-
-	// FILE_DATA_CHANNEL carries the pb channel (PortMappingFrame messages)
-	fileDC, err := pc.CreateDataChannel(LabelFile, &webrtc.DataChannelInit{})
-	if err != nil {
-		return fmt.Errorf("create file channel: %w", err)
-	}
-	p.mu.Lock()
-	p.fileDC = fileDC
-	p.mu.Unlock()
-	fileDC.OnOpen(func() {
-		logging.Infof("[peer] file data channel open")
-		p.mu.Lock()
-		fn := p.onFileOpen
-		p.mu.Unlock()
-		if fn != nil {
-			fn()
-		}
-	})
-	fileDC.OnMessage(func(msg webrtc.DataChannelMessage) {
-		if p.onSignalData != nil {
-			p.onSignalData(msg.Data)
-		}
-	})
+	p.attachControl(control)
 
 	offer, err := pc.CreateOffer(nil)
 	if err != nil {
@@ -803,7 +766,7 @@ func (p *Peer) answerControlledOffer(msg soacEvent) error {
 	pc.SCTP().Transport().ICETransport().OnSelectedCandidatePairChange(func(pair *webrtc.ICECandidatePair) {
 		p.setSelectedCandidatePair(pc, "controlled", pair)
 	})
-	pc.OnDataChannel(p.setupControlledDataChannel)
+	pc.OnDataChannel(p.acceptDataChannel)
 
 	if err := pc.SetRemoteDescription(offer); err != nil {
 		return fmt.Errorf("set remote offer: %w", err)
@@ -887,377 +850,6 @@ func (p *Peer) drainPendingCandidates() {
 		if err := pc.AddICECandidate(cand); err != nil {
 			logging.Errorf("[peer] add pending candidate error: %v", err)
 		}
-	}
-}
-
-func (p *Peer) setupControlledDataChannel(dc *webrtc.DataChannel) {
-	logging.Debugf("[peer] controlled remote data channel: %s", dc.Label())
-	switch dc.Label() {
-	case LabelBinary:
-		p.mu.Lock()
-		p.binaryDC = dc
-		p.mu.Unlock()
-		p.setupBinaryChannel(dc)
-	case LabelControl:
-		p.mu.Lock()
-		p.controlDC = dc
-		p.mu.Unlock()
-		dc.OnOpen(func() { logging.Debugf("[peer] controlled control channel open") })
-		dc.OnMessage(func(msg webrtc.DataChannelMessage) { p.handleControlEcho(msg.Data) })
-	case LabelText:
-		p.mu.Lock()
-		p.textDC = dc
-		p.mu.Unlock()
-		dc.OnOpen(func() {
-			logging.Debugf("[peer] controlled text channel open")
-			p.markTextOpen()
-		})
-		dc.OnMessage(func(msg webrtc.DataChannelMessage) { p.handleTextMessage(msg.Data) })
-	case LabelFile:
-		p.mu.Lock()
-		p.fileDC = dc
-		p.mu.Unlock()
-		// OnOpen replaces any earlier handler, so log and notify in one.
-		dc.OnOpen(func() {
-			logging.Infof("[peer] file data channel open")
-			p.mu.Lock()
-			fn := p.onFileOpen
-			p.mu.Unlock()
-			if fn != nil {
-				fn()
-			}
-		})
-		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-			if p.onSignalData != nil {
-				p.onSignalData(msg.Data)
-			}
-		})
-	}
-}
-
-// SendBinary sends data on the BINARY_DATA_CHANNEL.
-func (p *Peer) SendBinary(data []byte) error {
-	p.mu.Lock()
-	dc := p.binaryDC
-	p.mu.Unlock()
-	if dc == nil {
-		return fmt.Errorf("binary data channel not ready")
-	}
-	return dc.Send(data)
-}
-
-// SendControl sends data on the CONTROL_DATA_CHANNEL.
-func (p *Peer) SendControl(data []byte) error {
-	p.mu.Lock()
-	dc := p.controlDC
-	p.mu.Unlock()
-	if dc == nil {
-		return fmt.Errorf("control data channel not ready")
-	}
-	return dc.Send(data)
-}
-
-func (p *Peer) sendControlHandshake() {
-	for range 3 {
-		frame := gvpb.ControlHandshake(p.controlSeq.Add(1)-1, uint64(time.Now().Unix()), p.capability)
-		if err := p.SendControl(frame); err != nil {
-			logging.Errorf("[peer] control handshake send error: %v", err)
-			return
-		}
-	}
-}
-
-func (p *Peer) sendTextHandshake() {
-	frame := gvpb.TextHandshake(p.controlSeq.Add(1)-1, uint64(time.Now().Unix()))
-	if err := p.SendText(frame); err != nil {
-		logging.Errorf("[peer] text handshake send error: %v", err)
-	}
-}
-
-func (p *Peer) handleControlEcho(data []byte) {
-	remoteSeq, remoteFeatureFlags, ok := parseControlEcho(data)
-	if !ok {
-		return
-	}
-	p.controlEchoOnce.Do(func() {
-		args := fmt.Appendf(nil, `{"seq":%d}`, remoteSeq)
-		inner := appendPBVarintField(nil, 1, 1)
-		inner = appendPBBytesField(inner, 2, args)
-		inner = appendPBBytesField(inner, 4, remoteFeatureFlags)
-
-		out := appendPBVarintField(nil, 1, p.controlSeq.Add(1)-1)
-		out = appendPBVarintField(out, 2, uint64(time.Now().Unix()))
-		out = appendPBBytesField(out, 3, inner)
-
-		if err := p.SendControl(out); err != nil {
-			logging.Errorf("[peer] control echo send error: %v", err)
-			return
-		}
-		p.sendTextHandshake()
-	})
-}
-
-func parseControlEcho(data []byte) (uint64, []byte, bool) {
-	remoteSeq, ok := pbVarint(data, 1)
-	if !ok || remoteSeq == 0 {
-		return 0, nil, false
-	}
-
-	outerField, ok := pbField(data, 3)
-	if !ok {
-		return 0, nil, false
-	}
-
-	action, ok := pbVarint(outerField, 1)
-	if !ok || action != 1 {
-		return 0, nil, false
-	}
-	remoteFeatureFlags, ok := pbBytes(outerField, 4)
-	if !ok || len(remoteFeatureFlags) == 0 {
-		return 0, nil, false
-	}
-	return remoteSeq, append([]byte(nil), remoteFeatureFlags...), true
-}
-
-func pbField(data []byte, want uint64) ([]byte, bool) {
-	pos := 0
-	for pos < len(data) {
-		tag, n := readPBVarint(data[pos:])
-		if n == 0 {
-			return nil, false
-		}
-		pos += n
-		fieldNum := tag >> 3
-		wireType := tag & 7
-		if wireType != 2 {
-			if wireType == 0 {
-				_, n := readPBVarint(data[pos:])
-				if n == 0 {
-					return nil, false
-				}
-				pos += n
-				continue
-			}
-			return nil, false
-		}
-		length, n := readPBVarint(data[pos:])
-		if n == 0 || length > uint64(len(data)-pos-n) {
-			return nil, false
-		}
-		start := pos + n
-		end := start + int(length)
-		if fieldNum == want {
-			return data[start:end], true
-		}
-		pos = end
-	}
-	return nil, false
-}
-
-func pbVarint(data []byte, want uint64) (uint64, bool) {
-	pos := 0
-	for pos < len(data) {
-		tag, n := readPBVarint(data[pos:])
-		if n == 0 {
-			return 0, false
-		}
-		pos += n
-		fieldNum := tag >> 3
-		wireType := tag & 7
-		if wireType == 0 {
-			value, n := readPBVarint(data[pos:])
-			if n == 0 {
-				return 0, false
-			}
-			pos += n
-			if fieldNum == want {
-				return value, true
-			}
-			continue
-		}
-		if wireType != 2 {
-			return 0, false
-		}
-		length, n := readPBVarint(data[pos:])
-		if n == 0 || length > uint64(len(data)-pos-n) {
-			return 0, false
-		}
-		pos += n + int(length)
-	}
-	return 0, false
-}
-
-func pbBytes(data []byte, want uint64) ([]byte, bool) {
-	return pbField(data, want)
-}
-
-func appendPBVarintField(buf []byte, fieldNum, value uint64) []byte {
-	buf = appendPBVarint(buf, fieldNum<<3)
-	return appendPBVarint(buf, value)
-}
-
-func appendPBBytesField(buf []byte, fieldNum uint64, value []byte) []byte {
-	buf = appendPBVarint(buf, (fieldNum<<3)|2)
-	buf = appendPBVarint(buf, uint64(len(value)))
-	return append(buf, value...)
-}
-
-func appendPBVarint(buf []byte, v uint64) []byte {
-	for v >= 0x80 {
-		buf = append(buf, byte(v)|0x80)
-		v >>= 7
-	}
-	return append(buf, byte(v))
-}
-
-func readPBVarint(data []byte) (uint64, int) {
-	v, n := binary.Uvarint(data)
-	if n <= 0 {
-		return 0, 0
-	}
-	return v, n
-}
-
-func (p *Peer) markTextOpen() {
-	p.textOpenOnce.Do(func() { close(p.textOpen) })
-}
-
-// TextChannelOpen reports when TEXT_DATA_CHANNEL is usable. The mode callback
-// fires while ICE is still selecting a candidate pair, well before the data
-// channels exist, so anything that sends on this channel has to wait for it.
-func (p *Peer) TextChannelOpen() <-chan struct{} {
-	return p.textOpen
-}
-
-// maxPendingText bounds the messages held for a handler that is not installed
-// yet. The channel carries short control messages only.
-const maxPendingText = 16
-
-// OnTextMessage registers a handler for TEXT_DATA_CHANNEL payloads. uulink
-// uses this channel for its own peer-to-peer control messages; the official
-// client only sends a fixed protobuf handshake on it, which the handler is
-// expected to ignore.
-//
-// Messages that arrived before this call are replayed, because the peer is
-// wired up while the channel is already open and the remote side may have
-// spoken first.
-func (p *Peer) OnTextMessage(fn func([]byte)) {
-	p.mu.Lock()
-	p.onTextMessage = fn
-	pending := p.pendingText
-	p.pendingText = nil
-	p.mu.Unlock()
-	if fn == nil {
-		return
-	}
-	for _, data := range pending {
-		fn(data)
-	}
-}
-
-func (p *Peer) handleTextMessage(data []byte) {
-	p.mu.Lock()
-	fn := p.onTextMessage
-	if fn == nil {
-		if len(p.pendingText) < maxPendingText {
-			p.pendingText = append(p.pendingText, append([]byte(nil), data...))
-		}
-		p.mu.Unlock()
-		return
-	}
-	p.mu.Unlock()
-	fn(data)
-}
-
-func (p *Peer) SendText(data []byte) error {
-	p.mu.Lock()
-	dc := p.textDC
-	p.mu.Unlock()
-	if dc == nil {
-		return fmt.Errorf("text data channel not ready")
-	}
-	return dc.Send(data)
-}
-
-// SendSignalPB sends a binary gvpb Message on FILE_DATA_CHANNEL. The official
-// client logs this path as sentProtocolBufferfile/streamerDidReceiveFileData.
-func (p *Peer) SendSignalPB(msg []byte) error {
-	p.mu.Lock()
-	dc := p.fileDC
-	pc := p.pc
-	p.mu.Unlock()
-	if dc == nil || pc == nil {
-		return fmt.Errorf("file data channel not ready")
-	}
-
-	// Pion keeps every accepted message in one FIFO per association, so bytes
-	// beyond what the congestion window carries only delay later frames,
-	// including other streams' handshakes and acknowledgements. Serialize this
-	// path and hold the queue just above the window instead: a burst then
-	// waits here, where each busy stream holds a single frame and the mutex
-	// hands out turns roughly in arrival order.
-	p.fileSendMu.Lock()
-	defer p.fileSendMu.Unlock()
-	if err := waitForFileChannelCapacity(dc, pc.SCTP(), len(msg), p.network); err != nil {
-		return err
-	}
-	return dc.SendText(string(msg))
-}
-
-// minFileQueueMargin keeps pion's pending queue non-empty between capacity
-// polls; pion grows the congestion window only while data is pending.
-const minFileQueueMargin = 128 << 10
-
-// fileQueueLimit is the SCTP send queue the file channel may fill: the
-// congestion window plus a margin, capped by network.file_buffer_bytes.
-func fileQueueLimit(cwnd uint32, ceiling int) int {
-	window := int(cwnd)
-	return min(ceiling, window+max(window/2, minFileQueueMargin))
-}
-
-func waitForFileChannelCapacity(dc *webrtc.DataChannel, sctp *webrtc.SCTPTransport, messageSize int, network settings.Network) error {
-	if messageSize < 0 {
-		return fmt.Errorf("invalid file channel message size %d", messageSize)
-	}
-	if messageSize > network.FileBufferBytes {
-		return fmt.Errorf("file channel message exceeds buffer limit")
-	}
-	deadline := time.Now().Add(time.Duration(network.FileBufferWaitSeconds) * time.Second)
-	for {
-		if dc.ReadyState() != webrtc.DataChannelStateOpen {
-			return fmt.Errorf("file data channel is not open")
-		}
-		limit := fileQueueLimit(sctp.Stats().CongestionWindow, network.FileBufferBytes)
-		if sctp.BufferedAmount()+messageSize <= limit {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("file data channel remained above its %d-byte send queue limit", limit)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-// OnBinaryChannelOpen registers a callback fired when the binary channel opens.
-func (p *Peer) OnBinaryChannelOpen(fn func()) {
-	p.mu.Lock()
-	p.onBinaryOpen = fn
-	dc := p.binaryDC
-	p.mu.Unlock()
-	if dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen {
-		fn()
-	}
-}
-
-// OnFileChannelOpen registers a callback fired when FILE_DATA_CHANNEL opens.
-// If the channel is already open, the callback runs immediately.
-func (p *Peer) OnFileChannelOpen(fn func()) {
-	p.mu.Lock()
-	p.onFileOpen = fn
-	dc := p.fileDC
-	p.mu.Unlock()
-	if dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen {
-		fn()
 	}
 }
 
@@ -1355,14 +947,6 @@ func (p *Peer) RemoteCandidates() []string {
 	out := make([]string, len(p.remoteCandidates))
 	copy(out, p.remoteCandidates)
 	return out
-}
-
-// BinaryChannelOpen returns whether the binary channel is open.
-func (p *Peer) BinaryChannelOpen() bool {
-	p.mu.Lock()
-	dc := p.binaryDC
-	p.mu.Unlock()
-	return dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen
 }
 
 // OnModeChange registers a callback invoked with "direct" or "relay" whenever
@@ -1465,26 +1049,6 @@ func (p *Peer) Close() error {
 		return pc.Close()
 	}
 	return nil
-}
-
-func (p *Peer) setupBinaryChannel(dc *webrtc.DataChannel) {
-	dc.OnOpen(func() {
-		logging.Debugf("[peer] binary data channel open")
-		p.mu.Lock()
-		fn := p.onBinaryOpen
-		p.mu.Unlock()
-		if fn != nil {
-			fn()
-		}
-	})
-	dc.OnClose(func() {
-		logging.Debugf("[peer] binary data channel closed")
-	})
-	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-		if p.onBinaryData != nil {
-			p.onBinaryData(msg.Data)
-		}
-	})
 }
 
 func gzipCompress(data []byte) ([]byte, error) {

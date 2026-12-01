@@ -31,7 +31,6 @@ type controllerOptions struct {
 	shareCode         string
 	capability        string
 	transportMode     peer.TransportMode
-	pckSweep          bool
 	mixKCP            bool
 	targetSessions    int
 	// rules are the local listeners; the caller has validated them.
@@ -192,16 +191,6 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 	if options.capability == "" {
 		capability = nil
 	}
-	var debugRule tunnel.Rule
-	var ruleID string
-	if len(rules) > 0 {
-		debugRule = rules[0]
-		ruleID = debugRule.ID
-	}
-	if options.pckSweep && len(rules) == 0 {
-		return permanent(fmt.Errorf("-pck-sweep requires at least one port mapping"))
-	}
-
 	// Step 4: control handshake (gets client_id, ice_id, TURN servers)
 	var tun *tunnel.Tunnel
 	peerDeviceID := cfg.DeviceID
@@ -214,9 +203,6 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 		peerDeviceID = controllerGuestDeviceID
 		logging.Debugf("control ConnectOptions device_id=%s auth_device_id=%s", peerDeviceID, cfg.DeviceID)
 	}
-	wired := make(chan struct{})
-	var primarySession tunnel.Session
-	var expandPool *tunnel.AdaptiveSessionPool
 	p, err := peer.NewController(&peer.Config{
 		Capability:    capability,
 		VersionName:   cfg.Identity().VersionName,
@@ -227,16 +213,13 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 		AppControlID:  controllerAppControlID,
 		Passive:       room.IsRoomFileController,
 		TransportMode: options.transportMode,
-		OnSignalData: func(data []byte) {
-			<-wired
-			handleSessionData(tun, expandPool.Pool(), primarySession, data)
-		}})
+	})
 	if err != nil {
 		return fmt.Errorf("control handshake: %w", err)
 	}
 	defer p.Close()
 
-	// Step 6: start the local listener once the PM data channel is ready.
+	// Step 6: start the local listener once the control channel is ready.
 	// A relayed session is rate limited per TURN allocation, so the pool asks
 	// the served side for additional rooms in band and joins them here. The
 	// negotiator has to be in place before the peer reports its mode.
@@ -245,38 +228,28 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 	expandSet.transportTimeout = transportTimeout
 	defer expandSet.closeAll()
 	recoveryConfig := *cfg
-	adaptivePool := tunnel.NewAdaptiveSessionPool(options.targetSessions, tunnel.PolicyStreamLeastLoaded,
+	var pool *tunnel.SessionPool
+	pool = tunnel.NewSessionPool(options.targetSessions,
 		func(target int) error {
-			return maintainControllerPool(client, &recoveryConfig, negotiator, p, tun, expandPool, expandSet, target, options.transportMode, options.p2pTimeout, secPolicy)
+			return maintainControllerPool(client, &recoveryConfig, negotiator, p, tun, pool, expandSet, target, options.transportMode, options.p2pTimeout, secPolicy)
 		})
-	expandPool = adaptivePool
-	primarySession = tunnel.NewSimpleSession("primary", &peerSender{peer: p}, nil)
-	adaptivePool.Pool().AddSession(primarySession)
-	p.OnModeChange(adaptivePool.OnModeDetected)
-
-	tun, err = tunnel.NewTunnelWithSettings(rules, adaptivePool, cfg.Network)
+	tun, err = tunnel.NewTunnelWithSettings(rules, pool, cfg.Network)
 	if err != nil {
 		return err
 	}
 	tun.SetSecurityPolicy(secPolicy)
-	defer attachTelemetry(ctx, p, adaptivePool, tun)()
-	close(wired)
-	// Registered once tun exists: earlier messages are replayed to it.
-	onEarlyData := earlyDataHandler(p, tun.EnableEarlyData, true)
-	p.OnTextMessage(func(data []byte) {
-		if !negotiator.handle(data) {
-			onEarlyData(data)
-		}
-	})
+	defer attachTelemetry(ctx, p, pool, tun)()
+	tun.AddSession("primary", p)
+	p.OnControlMessage(func(data []byte) { negotiator.handle(data) })
+	p.OnModeChange(pool.OnModeDetected)
 	runErr := make(chan error, 1)
 	monitorPrimary(expandSet.ctx, p, runErr)
 	tunnelReady := make(chan struct{})
-	var tunnelReadyOnce sync.Once
 	// The LAN announcer is started from the data-channel callback and stopped
 	// from this goroutine, so guard it.
 	var lanMu sync.Mutex
 	var lanAnnouncer *landiscover.Service
-	p.OnFileChannelOpen(func() {
+	p.OnControlOpen(func() {
 		if err := p.ValidateTransportMode(); err != nil {
 			select {
 			case runErr <- fmt.Errorf("validate transport: %w", err):
@@ -308,7 +281,7 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 			logging.Infof("inbound port mapping active (no local listeners configured)")
 		}
 		logSecurityPolicy(secPolicy)
-		tunnelReadyOnce.Do(func() { close(tunnelReady) })
+		close(tunnelReady)
 	})
 	defer tun.Stop()
 	defer func() {
@@ -322,10 +295,6 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 
 	if err := p.Connect(nil); err != nil {
 		return fmt.Errorf("peer connect: %w", err)
-	}
-
-	if options.pckSweep {
-		startPCKSweep(p, debugRule, ruleID)
 	}
 
 	logging.Infof("waiting for WebRTC connection")

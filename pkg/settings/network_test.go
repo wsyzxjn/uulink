@@ -3,16 +3,16 @@ package settings
 import "testing"
 
 func TestNetworkOverridesAndLimits(t *testing.T) {
-	n, err := (Network{STUNServers: []string{}, MaxInFlight: 32, SessionLimit: 24, ConnectTimeoutSeconds: 7}).Resolve()
+	n, err := (Network{STUNServers: []string{}, SessionLimit: 24, ConnectTimeoutSeconds: 7}).Resolve()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(n.STUNServers) != 0 || n.MaxInFlight != 32 || n.SessionLimit != 24 || n.ConnectTimeoutSeconds != 7 || n.SCTPReceiveBufferBytes != 4<<20 {
+	if len(n.STUNServers) != 0 || n.SessionLimit != 24 || n.ConnectTimeoutSeconds != 7 || n.SCTPReceiveBufferBytes != 4<<20 {
 		t.Fatalf("unexpected settings: %+v", n)
 	}
 	for _, input := range []Network{
-		{MaxInFlight: -1}, {MaxInFlight: 4097}, {SessionLimit: HardSessionLimit + 1},
-		{FileBufferBytes: 1}, {STUNServers: []string{"https://example.com"}},
+		{SessionLimit: HardSessionLimit + 1},
+		{STUNServers: []string{"https://example.com"}},
 		{STUNServers: []string{"turn:example.com:3478"}}, {STUNServers: []string{"stun:"}},
 	} {
 		if _, err := input.Resolve(); err == nil {

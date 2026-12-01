@@ -18,7 +18,7 @@ import (
 )
 
 // BenchmarkLoopbackTunnel measures verified TCP echo traffic through the real
-// tunnel, Peer.SendSignalPB and Pion stack. It excludes connection setup and
+// tunnel, native data channels and Pion stack. It excludes connection setup and
 // uses direct local ICE candidates; it does not measure a WAN or TURN relay.
 func BenchmarkLoopbackTunnel(b *testing.B) {
 	level := logging.CurrentLevel()
@@ -106,29 +106,49 @@ func loopbackTunnel(t testing.TB) string {
 		}
 	}()
 	network := settings.Defaults()
+	a, z := localPeerPair(t, network)
+	rule := tunnel.Rule{ID: "1", TargetHost: "127.0.0.1", TargetPort: ln.Addr().(*net.TCPAddr).Port}
+	tunA, err := tunnel.NewTunnelWithSettings([]tunnel.Rule{rule}, tunnel.NewSessionPool(1, nil), network)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunZ, err := tunnel.NewTunnelWithSettings(nil, tunnel.NewSessionPool(1, nil), network)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tunA.Stop)
+	t.Cleanup(tunZ.Stop)
+	tunA.AddSession("primary", a)
+	tunZ.AddSession("primary", z)
+	if err := tunA.Start(); err != nil {
+		t.Fatal(err)
+	}
+	addr, err := tunA.ListenerAddr("1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return addr.String()
+}
+
+func localPeerPair(t testing.TB, network settings.Network) (*Peer, *Peer) {
+	t.Helper()
 	makePeer := func() *Peer {
 		pc, err := newWebRTCAPI(network).NewPeerConnection(webrtc.Configuration{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		p := &Peer{pc: pc, network: network, statsDone: make(chan struct{})}
+		p := newPeer(nil, network)
+		p.pc = pc
+		pc.OnDataChannel(p.acceptDataChannel)
 		t.Cleanup(func() { _ = p.Close() })
 		return p
 	}
 	a, z := makePeer(), makePeer()
-	tunA := tunnel.NewTunnelWithRules([]tunnel.Rule{{ID: "1", LocalHost: "127.0.0.1", TargetHost: "127.0.0.1", TargetPort: ln.Addr().(*net.TCPAddr).Port}}, peerFrameSender{a})
-	tunZ := tunnel.NewTunnelWithRules(nil, peerFrameSender{z})
-	t.Cleanup(tunA.Stop)
-	t.Cleanup(tunZ.Stop)
-	a.onSignalData, z.onSignalData = tunA.HandleMessage, tunZ.HandleMessage
-	ready := make(chan struct{})
-	a.onFileOpen = func() { close(ready) }
-	z.pc.OnDataChannel(z.setupControlledDataChannel)
-	dc, err := a.pc.CreateDataChannel(LabelFile, nil)
+	control, err := a.pc.CreateDataChannel("control", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.setupControlledDataChannel(dc)
+	a.attachControl(control)
 	negotiate := func(from, to *webrtc.PeerConnection, description webrtc.SessionDescription) {
 		gathered := webrtc.GatheringCompletePromise(from)
 		if err := from.SetLocalDescription(description); err != nil {
@@ -154,16 +174,198 @@ func loopbackTunnel(t testing.TB) string {
 	}
 	negotiate(z.pc, a.pc, answer)
 	select {
-	case <-ready:
+	case <-a.ControlReady():
 	case <-time.After(10 * time.Second):
-		t.Fatal("file channel readiness timeout")
+		t.Fatal("control channel readiness timeout")
 	}
-	if err := tunA.Start(); err != nil {
-		t.Fatal(err)
-	}
-	addr, err := tunA.ListenerAddr("1")
+	return a, z
+}
+
+// Two TCP connections use two actual WebRTC sessions. Removing one session
+// must release its socket without affecting the other stream or new accepts.
+func TestPooledChannelsSurviveSessionRemoval(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return addr.String()
+	defer listener.Close()
+	go func() {
+		for {
+			c, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer c.Close(); _, _ = io.Copy(c, c) }()
+		}
+	}()
+	network := settings.Defaults()
+	pool := tunnel.NewSessionPool(2, nil)
+	rules := []tunnel.Rule{{ID: "1", TargetHost: "127.0.0.1", TargetPort: listener.Addr().(*net.TCPAddr).Port}}
+	local, err := tunnel.NewTunnelWithSettings(rules, pool, network)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Stop()
+	remote, err := tunnel.NewTunnelWithSettings(nil, tunnel.NewSessionPool(2, nil), network)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remote.Stop()
+	for _, id := range []string{"first", "second"} {
+		a, b := localPeerPair(t, network)
+		local.AddSession(id, a)
+		remote.AddSession(id, b)
+	}
+	if err := local.Start(); err != nil {
+		t.Fatal(err)
+	}
+	addr, err := local.ListenerAddr("1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func() net.Conn {
+		t.Helper()
+		c, err := net.DialTimeout("tcp", addr.String(), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+		return c
+	}
+	echo := func(c net.Conn, data []byte) {
+		t.Helper()
+		if _, err := c.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, len(data))
+		if _, err := io.ReadFull(c, got); err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("echo mismatch (%d bytes): %v", len(data), err)
+		}
+	}
+	first := open()
+	echo(first, []byte("first"))
+	second := open()
+	echo(second, []byte("second"))
+	pool.RemoveSession("first")
+	_ = first.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, err = first.Read(make([]byte, 1))
+	if err == nil {
+		t.Fatal("removed session kept its TCP connection")
+	}
+	if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+		t.Fatal("removed session left the TCP socket open")
+	}
+	// A multi-message response, large enough to exercise the SCTP window.
+	echo(second, bytes.Repeat([]byte("healthy"), 64<<10))
+	echo(open(), []byte("new connection"))
+}
+
+// Aborting active bulk downloads mid-flight must not pin the SCTP association
+// receiver window at zero or block subsequent DataChannel opens on the session.
+func TestAbortedBulkDownloadDoesNotDeadlockSCTP(t *testing.T) {
+	blastLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blastLn.Close()
+	chunk := bytes.Repeat([]byte("B"), 64<<10)
+	go func() {
+		for {
+			conn, err := blastLn.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				for {
+					if _, err := conn.Write(chunk); err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			conn, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer conn.Close(); _, _ = io.Copy(conn, conn) }()
+		}
+	}()
+
+	network := settings.Defaults()
+	network.SCTPReceiveBufferBytes = 256 << 10
+	localPeer, remotePeer := localPeerPair(t, network)
+	rules := []tunnel.Rule{
+		{ID: "blast", TargetHost: "127.0.0.1", TargetPort: blastLn.Addr().(*net.TCPAddr).Port},
+		{ID: "echo", TargetHost: "127.0.0.1", TargetPort: echoLn.Addr().(*net.TCPAddr).Port},
+	}
+	local, err := tunnel.NewTunnelWithSettings(rules, tunnel.NewSessionPool(1, nil), network)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Stop()
+	remote, err := tunnel.NewTunnelWithSettings(nil, tunnel.NewSessionPool(1, nil), network)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remote.Stop()
+	local.AddSession("primary", localPeer)
+	remote.AddSession("primary", remotePeer)
+	if err := local.Start(); err != nil {
+		t.Fatal(err)
+	}
+	blastAddr, err := local.ListenerAddr("blast")
+	if err != nil {
+		t.Fatal(err)
+	}
+	echoAddr, err := local.ListenerAddr("echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for idx := range 8 {
+		conn, err := net.DialTimeout("tcp", blastAddr.String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 32<<10)
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			t.Fatalf("read initial bulk chunk: %v", err)
+		}
+		if idx%2 == 1 {
+			_ = conn.(*net.TCPConn).CloseWrite()
+			time.Sleep(10 * time.Millisecond)
+		}
+		_ = conn.(*net.TCPConn).SetLinger(0)
+		_ = conn.Close()
+	}
+
+	for idx := range 8 {
+		conn, err := net.DialTimeout("tcp", echoAddr.String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial echo %d: %v", idx, err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		msg := []byte(fmt.Sprintf("after-abort-%d", idx))
+		if _, err := conn.Write(msg); err != nil {
+			_ = conn.Close()
+			t.Fatalf("write echo %d: %v", idx, err)
+		}
+		got := make([]byte, len(msg))
+		if _, err := io.ReadFull(conn, got); err != nil || !bytes.Equal(got, msg) {
+			_ = conn.Close()
+			t.Fatalf("read echo %d: got=%q err=%v", idx, got, err)
+		}
+		_ = conn.Close()
+	}
 }

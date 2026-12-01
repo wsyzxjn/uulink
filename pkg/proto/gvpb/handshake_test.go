@@ -2,6 +2,7 @@ package gvpb
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"testing"
 )
@@ -17,4 +18,66 @@ func TestConnectOptionsMatchesCompatibleCapture(t *testing.T) {
 	if !bytes.Equal(got, want) {
 		t.Fatalf("compatibility profile changed:\ngot  %x\nwant %x", got, want)
 	}
+}
+
+func TestStructuredConnectOptionsUsesPerPeerIdentity(t *testing.T) {
+	capability := mustHex(t, "08061003180320022801300238024003480150015801")
+	encoded := ConnectOptions("long-device-id-beyond-sixteen-characters", "5.2.1", capability)
+	if device, ok := pbBytesField(encoded, 9); !ok || string(device) != "long-device-id-beyond-sixteen-characters" {
+		t.Fatal("device identity not encoded")
+	}
+	if version, ok := pbBytesField(encoded, 12); !ok || string(version) != "5.2.1" {
+		t.Fatal("version not encoded")
+	}
+	if cap, ok := pbBytesField(encoded, 11); !ok || !bytes.Equal(cap, capability) {
+		t.Fatal("capability not encoded")
+	}
+	other := ConnectOptions("another-device", "5.2.2", nil)
+	if bytes.Contains(other, capability) {
+		t.Fatal("capability override leaked into another peer")
+	}
+}
+
+func mustHex(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func pbBytesField(data []byte, want uint64) ([]byte, bool) {
+	pos := 0
+	for pos < len(data) {
+		tag, n := binary.Uvarint(data[pos:])
+		if n <= 0 {
+			return nil, false
+		}
+		pos += n
+		fieldNum := tag >> 3
+		wireType := tag & 7
+		switch wireType {
+		case 0:
+			_, n := binary.Uvarint(data[pos:])
+			if n <= 0 {
+				return nil, false
+			}
+			pos += n
+		case 2:
+			length, n := binary.Uvarint(data[pos:])
+			if n <= 0 || length > uint64(len(data)-pos-n) {
+				return nil, false
+			}
+			start := pos + n
+			end := start + int(length)
+			if fieldNum == want {
+				return data[start:end], true
+			}
+			pos = end
+		default:
+			return nil, false
+		}
+	}
+	return nil, false
 }

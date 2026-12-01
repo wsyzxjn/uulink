@@ -1,7 +1,7 @@
 //go:build experiments
 
 // Protocol experiments from the reverse-engineering phase. They are excluded
-// from normal builds; compile with -tags experiments to get the -pck-sweep and
+// from normal builds; compile with -tags experiments to get the
 // -mixkcp flags back.
 
 package main
@@ -13,12 +13,10 @@ import (
 	"net"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/wsyzxjn/uulink/pkg/logging"
 	"github.com/wsyzxjn/uulink/pkg/peer"
-	"github.com/wsyzxjn/uulink/pkg/tunnel"
 	"github.com/wsyzxjn/uulink/pkg/tunnel/mixkcp"
 	"github.com/wsyzxjn/uulink/pkg/tunnel/mixsend"
 )
@@ -27,57 +25,13 @@ var experimentMixKCPFrame string
 
 // bindExperimentFlags adds the experiment switches to a controller command.
 func bindExperimentFlags(fs *flag.FlagSet) {
-	fs.BoolVar(experimentPCKSweep, "pck-sweep", false, debugUsagePrefix+"sweep PCK.V3 channels with CONNECT frames after setup")
-	fs.BoolVar(experimentMixKCP, "mixkcp", false, debugUsagePrefix+"replay an explicitly supplied complete UDP datagram (requires -mixkcp-frame)")
+	fs.BoolVar(&experimentMixKCP, "mixkcp", false, debugUsagePrefix+"replay an explicitly supplied complete UDP datagram (requires -mixkcp-frame)")
 	fs.StringVar(&experimentMixKCPFrame, "mixkcp-frame", "", debugUsagePrefix+"file containing a complete encoded mix-kcp datagram")
-}
-
-// startPCKSweep replicates the observed channel setup and probes which PCK
-// logical channel accepts port-mapping frames. It is intentionally isolated
-// from the normal controller path because it is a protocol experiment.
-func startPCKSweep(p *peer.Peer, rule tunnel.Rule, ruleID string) {
-	ready := make(chan struct{})
-	var once sync.Once
-	p.OnBinaryChannelOpen(func() {
-		once.Do(func() { close(ready) })
-	})
-
-	go func() {
-		<-ready
-		time.Sleep(500 * time.Millisecond)
-		logging.Debugf("[pck] replicating channel setup")
-		for _, kind := range []uint64{1, 2} {
-			if err := p.SendSignalPB(tunnel.BuildSessionSetup(kind)); err != nil {
-				logging.Errorf("[pck] setup %d error: %v", kind, err)
-			}
-		}
-		time.Sleep(300 * time.Millisecond)
-		for _, channel := range []uint32{3, 4} {
-			if err := p.SendSignalPB(tunnel.BuildRegistration(channel)); err != nil {
-				logging.Errorf("[pck] reg %d error: %v", channel, err)
-			}
-			time.Sleep(200 * time.Millisecond)
-		}
-		for channel := uint32(0); channel <= 20; channel++ {
-			frame, err := tunnel.BuildConnectPCK(channel, ruleID, "1", rule.TargetHost, rule.TargetPort)
-			if err != nil {
-				logging.Errorf("[pck] build CONNECT error: %v", err)
-				continue
-			}
-			if err := p.SendSignalPB(frame); err != nil {
-				logging.Errorf("[pck] target chan %d send error: %v", channel, err)
-				continue
-			}
-			logging.Debugf("[pck] CONNECT sent on target chan %d", channel)
-			time.Sleep(2 * time.Second)
-		}
-		logging.Debugf("[pck] sweep done")
-	}()
 }
 
 // validateExperimentFlags rejects incomplete probes before creating a room.
 func validateExperimentFlags() error {
-	if !*experimentMixKCP {
+	if !experimentMixKCP {
 		return nil
 	}
 	if experimentMixKCPFrame == "" {

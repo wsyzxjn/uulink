@@ -28,7 +28,7 @@ type tunnelTelemetrySnapshot struct {
 type tunnelTelemetrySink struct {
 	mu           sync.Mutex
 	peer         *peer.Peer
-	pool         *tunnel.AdaptiveSessionPool
+	pool         *tunnel.SessionPool
 	tun          *tunnel.Tunnel
 	lastSampleAt time.Time
 	lastSent     uint64
@@ -44,7 +44,7 @@ func withTelemetrySink(ctx context.Context, sink *tunnelTelemetrySink) context.C
 	return context.WithValue(ctx, telemetryContextKey{}, sink)
 }
 
-func attachTelemetry(ctx context.Context, p *peer.Peer, pool *tunnel.AdaptiveSessionPool, tun *tunnel.Tunnel) func() {
+func attachTelemetry(ctx context.Context, p *peer.Peer, pool *tunnel.SessionPool, tun *tunnel.Tunnel) func() {
 	sink, ok := ctx.Value(telemetryContextKey{}).(*tunnelTelemetrySink)
 	if !ok || sink == nil {
 		return func() {}
@@ -89,7 +89,7 @@ func (s *tunnelTelemetrySink) snapshot() tunnelTelemetrySnapshot {
 
 	var out tunnelTelemetrySnapshot
 	if pool != nil {
-		out.ActiveSessions = pool.Pool().SessionCount()
+		out.ActiveSessions = pool.SessionCount()
 		if mode := pool.CurrentMode(); mode != "" && mode != "unavailable" {
 			out.PathMode = mode
 		}

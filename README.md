@@ -1,6 +1,6 @@
 # uulink
 
-uulink is a lightweight TCP port forwarding tool built on the NetEase UU Remote network. It establishes stable point-to-point (P2P) TCP tunnels between devices across private networks without requiring the official GUI client on target machines.
+uulink is a lightweight TCP port forwarding tool built on the NetEase UU Remote network. It establishes stable point-to-point (P2P) TCP tunnels between devices across private networks with uulink running on both endpoints.
 
 ## Use Cases
 
@@ -482,7 +482,7 @@ Protocol experiments are excluded from normal builds. See the [developer notes](
 
 `-transport relay` is a controller-only hard requirement: the controller accepts only TURN relay candidates and fails if no TURN server or relay connection is available. The serving commands have no `-transport` flag; a server-side relay requirement is represented by the signaling response, not by a local server flag.
 
-For automatic relay pooling, use `share serve -custom` on the server and join its single share with a logged-in controller. Auto mode is the default and uses a default cap of `4` sessions; set `-sessions 8` on both ends for a larger cap. The default limit is 16; `network.session_limit` can raise it to 64 on both ends. The primary share stays stable while additional rooms are created automatically. Older peers and unavailable expansion fall back to the primary session. Each TCP connection stays on one session, so more sessions benefit multiple concurrent connections, not a single download connection.
+For automatic relay pooling, use `share serve -custom` on the server and join its single share with a logged-in controller. Auto mode is the default and uses a default cap of `4` sessions; set `-sessions 8` on both ends for a larger cap. The default limit is 16; `network.session_limit` can raise it to 64 on both ends. The primary share stays stable while additional rooms are created automatically. If expansion is unavailable, the primary session continues forwarding. Each TCP connection stays on one session, so more sessions benefit multiple concurrent connections, not a single download connection.
 
 `share serve -sessions N` also supports preparing rooms up front and printing comma-separated share IDs and codes. Pass all pairs to `share join` on the controller. These temporary room identities change after a restart.
 
@@ -513,7 +513,7 @@ Pooled relay sessions are monitored independently: a failed session is removed, 
 
 **Q: The client reports that the target device is offline or cannot connect.**
 
-1. Ensure the target machine is actively running `./uulink serve` (or running the official client).
+1. Ensure the target machine is actively running `./uulink serve`.
 2. Verify that `-device` matches the target machine device ID exactly (check with `./uulink list`).
 3. Check whether your login session has expired by running `./uulink refresh-login`.
 
@@ -526,11 +526,10 @@ as relay-only (`server_requires_relay=true`), which is common for share and gues
 rooms. In that case every stream goes through a TURN relay even when both peers
 are directly reachable, and latency is dominated by the relay path.
 
-When a uulink controller joins `serve` or the single share of `share serve`, a
-new forwarded connection sends its first bytes together with its CONNECT
-instead of waiting a round trip for the target's acknowledgement. Rooms
-prepared with `share serve -sessions N` and targets running the official client
-keep that wait.
+Both endpoints must use a version of uulink with native TCP data channels.
+Each forwarded connection opens a `tcp` channel on an existing WebRTC session.
+The receiving peer checks the target, connects to it, and then starts passing
+bytes. A separate `control` channel handles pool expansion.
 
 **Q: Can other devices on my local network access the forwarded port?**
 

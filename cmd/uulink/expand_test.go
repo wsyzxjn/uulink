@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -10,9 +9,9 @@ import (
 
 type replySender func([]byte) error
 
-func (f replySender) SendText(data []byte) error { return f(data) }
+func (f replySender) SendControl(data []byte) error { return f(data) }
 
-func expansionReply(n *expandNegotiator, shares []expandShare) textSender {
+func expansionReply(n *expandNegotiator, shares []expandShare) controlSender {
 	return replySender(func(data []byte) error {
 		request, _ := parseExpandMessage(data)
 		reply, err := json.Marshal(&expandMessage{UULink: expandProtocolVersion, Type: expandTypeOffer, RequestID: request.RequestID, Shares: shares})
@@ -48,7 +47,7 @@ func TestNegotiatorDoesNotReuseCanceledReply(t *testing.T) {
 // fakeSender records what the expansion exchange writes to the peer.
 type fakeSender struct{ sent [][]byte }
 
-func (f *fakeSender) SendText(data []byte) error {
+func (f *fakeSender) SendControl(data []byte) error {
 	f.sent = append(f.sent, append([]byte(nil), data...))
 	return nil
 }
@@ -62,18 +61,6 @@ func (f *fakeSender) last() *expandMessage {
 		return nil
 	}
 	return &msg
-}
-
-func TestParseExpandMessageRejectsOfficialTextHandshake(t *testing.T) {
-	// The official client sends this protobuf frame on TEXT_DATA_CHANNEL; it
-	// must never be read as a uulink control message.
-	frame, err := hex.DecodeString("080410c4d8d1d4066a040a020102")
-	if err != nil {
-		t.Fatalf("decode handshake: %v", err)
-	}
-	if _, ok := parseExpandMessage(frame); ok {
-		t.Fatal("official text handshake was parsed as a uulink message")
-	}
 }
 
 func TestParseExpandMessageRejectsForeignJSON(t *testing.T) {
@@ -121,10 +108,10 @@ func TestNegotiatorIgnoresUnrelatedPayloads(t *testing.T) {
 func TestNegotiatorDropsDuplicateOffers(t *testing.T) {
 	n := newExpandNegotiator()
 	shares, err := n.request(replySender(func(data []byte) error {
-		if err := expansionReply(n, []expandShare{{ID: "1", Code: "A"}}).SendText(data); err != nil {
+		if err := expansionReply(n, []expandShare{{ID: "1", Code: "A"}}).SendControl(data); err != nil {
 			return err
 		}
-		return expansionReply(n, []expandShare{{ID: "2", Code: "B"}}).SendText(data)
+		return expansionReply(n, []expandShare{{ID: "2", Code: "B"}}).SendControl(data)
 	}), 1)
 	if err != nil || len(shares) != 1 || shares[0].ID != "1" {
 		t.Fatalf("first reply not preserved: shares=%v err=%v", shares, err)

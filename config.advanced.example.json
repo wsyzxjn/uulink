@@ -32,9 +32,6 @@
     "sctp_receive_buffer_bytes": 4194304,
     "sctp_min_cwnd_bytes": 131072,
     "sctp_rto_max_ms": 1500,
-    "file_buffer_bytes": 8388608,
-    "file_buffer_wait_seconds": 30,
-    "max_in_flight": 128,
     "session_limit": 16
   }
 }

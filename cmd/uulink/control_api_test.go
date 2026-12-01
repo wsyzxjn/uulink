@@ -235,14 +235,12 @@ func TestDashboardServerTokenAuthAndPNA(t *testing.T) {
 		Enabled: true,
 		Listen:  "127.0.0.1:0",
 	}
-	srv1, cleanup1, err := startControlAPIIfEnabled(persistPath, persistCfg)
+	firstToken, generated, err := ensureControlAPIToken(persistPath, persistCfg)
 	if err != nil {
-		t.Fatalf("startControlAPIIfEnabled first start: %v", err)
+		t.Fatalf("ensureControlAPIToken first call: %v", err)
 	}
-	firstToken := srv1.token
-	cleanup1()
-	if len(firstToken) < 32 {
-		t.Fatalf("expected persisted random token >= 32 chars, got %q", firstToken)
+	if !generated || len(firstToken) < 32 {
+		t.Fatalf("expected generated random token >= 32 chars, got (%q, %v)", firstToken, generated)
 	}
 
 	reloaded, err := auth.LoadConfigFile(persistPath)
@@ -251,5 +249,10 @@ func TestDashboardServerTokenAuthAndPNA(t *testing.T) {
 	}
 	if reloaded.API.Token != firstToken {
 		t.Fatalf("persisted api.token = %q, want %q", reloaded.API.Token, firstToken)
+	}
+
+	secondToken, generatedAgain, err := ensureControlAPIToken(persistPath, reloaded)
+	if err != nil || generatedAgain || secondToken != firstToken {
+		t.Fatalf("ensureControlAPIToken reload = (%q, %v, %v), want (%q, false, nil)", secondToken, generatedAgain, err, firstToken)
 	}
 }

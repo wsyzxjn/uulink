@@ -324,17 +324,6 @@ func generateAppControlID() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
-// peerSender adapts peer.Peer to tunnel.FrameSender, wrapping frames in
-// the signaling pb channel events.
-type peerSender struct {
-	peer *peer.Peer
-}
-
-func (s *peerSender) SendFrame(msg []byte) error {
-	// PM protobuf messages are sent directly on FILE_DATA_CHANNEL.
-	return s.peer.SendSignalPB(msg)
-}
-
 func mapKeys(m map[string]any) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {

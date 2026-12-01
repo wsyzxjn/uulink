@@ -15,7 +15,6 @@ import (
 	"github.com/wsyzxjn/uulink/pkg/auth"
 	"github.com/wsyzxjn/uulink/pkg/logging"
 	"github.com/wsyzxjn/uulink/pkg/peer"
-	"github.com/wsyzxjn/uulink/pkg/proto/gvpb"
 	"github.com/wsyzxjn/uulink/pkg/settings"
 	"github.com/wsyzxjn/uulink/pkg/signaling"
 	"github.com/wsyzxjn/uulink/pkg/tunnel"
@@ -380,8 +379,7 @@ func doMultiSessionController(ctx context.Context, client *api.Client, cfg *auth
 		return fmt.Errorf("share count exceeds network.session_limit")
 	}
 	logging.Infof("starting multi-session controller with %d sessions", len(shares))
-	pool := tunnel.NewAdaptiveSessionPool(len(shares), tunnel.PolicyStreamLeastLoaded, nil)
-	defer pool.Close()
+	pool := tunnel.NewSessionPool(len(shares), nil)
 	tun, err := tunnel.NewTunnelWithSettings(rules, pool, cfg.Network)
 	if err != nil {
 		return err
@@ -422,7 +420,7 @@ func doMultiSessionController(ctx context.Context, client *api.Client, cfg *auth
 	return set.waitForShutdown(ctx, options.transportMode == peer.TransportRelay)
 }
 
-func startPooledController(ctx context.Context, client *api.Client, cfg *auth.Config, tun *tunnel.Tunnel, pool *tunnel.AdaptiveSessionPool, set *sessionSet, sessionID string, entry shareEntry, useGuest bool, transportMode peer.TransportMode, p2pTimeout time.Duration, rules []tunnel.Rule, secPolicy tunnel.SecurityPolicy) (*sessionRuntime, error) {
+func startPooledController(ctx context.Context, client *api.Client, cfg *auth.Config, tun *tunnel.Tunnel, pool *tunnel.SessionPool, set *sessionSet, sessionID string, entry shareEntry, useGuest bool, transportMode peer.TransportMode, p2pTimeout time.Duration, rules []tunnel.Rule, secPolicy tunnel.SecurityPolicy) (*sessionRuntime, error) {
 	var room *api.RoomConnectionInfo
 	peerDeviceID := cfg.DeviceID
 	if useGuest {
@@ -450,10 +448,8 @@ func startPooledController(ctx context.Context, client *api.Client, cfg *auth.Co
 	}
 	rt := &sessionRuntime{id: sessionID, sig: sig, done: make(chan struct{})}
 	// Cleanup is installed before readiness can race with a timeout.
-	rt.cleanup = func() { tun.CloseStreams(pool.Pool().RemoveSession(sessionID)) }
+	rt.cleanup = func() { pool.RemoveSession(sessionID) }
 
-	var poolSession *tunnel.SimpleSession
-	wired := make(chan struct{})
 	p, err := peer.NewController(&peer.Config{
 		VersionName:   cfg.Identity().VersionName,
 		Platform:      cfg.Identity().Platform,
@@ -461,25 +457,19 @@ func startPooledController(ctx context.Context, client *api.Client, cfg *auth.Co
 		Signal:        sig,
 		DeviceID:      peerDeviceID,
 		TransportMode: transportMode,
-		OnSignalData: func(data []byte) {
-			<-wired
-			handleSessionData(tun, pool.Pool(), poolSession, data)
-		},
 	})
 	if err != nil {
 		rt.close()
 		return nil, fmt.Errorf("control handshake: %w", err)
 	}
 	rt.peer = p
-	poolSession = tunnel.NewSimpleSession(sessionID, &peerSender{peer: p}, nil)
-	close(wired)
 	if err := p.Connect(nil); err != nil {
 		rt.close()
 		return nil, fmt.Errorf("peer connect: %w", err)
 	}
 
 	ready := make(chan error, 1)
-	p.OnFileChannelOpen(func() {
+	p.OnControlOpen(func() {
 		if err := p.ValidateTransportMode(); err != nil {
 			select {
 			case ready <- fmt.Errorf("%s: validate transport: %w", sessionID, err):
@@ -487,12 +477,12 @@ func startPooledController(ctx context.Context, client *api.Client, cfg *auth.Co
 			}
 			return
 		}
-		rt.activate(func() { pool.Pool().AddSession(poolSession) })
+		rt.activate(func() { tun.AddSession(sessionID, p) })
 		select {
 		case ready <- nil:
 		default:
 		}
-		logging.Infof("[pool] controller %s ready (sessions in pool: %d)", sessionID, pool.Pool().SessionCount())
+		logging.Infof("[pool] controller %s ready (sessions in pool: %d)", sessionID, pool.SessionCount())
 		set.startTunnelOnce(tun, rules, secPolicy, "multi-session port forwarding active")
 	})
 	var p2pTimer <-chan time.Time
@@ -503,7 +493,7 @@ func startPooledController(ctx context.Context, client *api.Client, cfg *auth.Co
 	select {
 	case err := <-ready:
 		if err == nil {
-			monitorSession(set, rt, tun, pool.Pool())
+			monitorSession(set, rt)
 			return rt, nil
 		}
 		rt.close()
@@ -518,7 +508,7 @@ func startPooledController(ctx context.Context, client *api.Client, cfg *auth.Co
 		select {
 		case err := <-ready:
 			if err == nil {
-				monitorSession(set, rt, tun, pool.Pool())
+				monitorSession(set, rt)
 				return rt, nil
 			}
 			rt.close()
@@ -560,8 +550,7 @@ func doMultiSessionUnboundGuestServe(ctx context.Context, cfg *auth.Config, rule
 	}
 	logging.Infof("initializing %d unbound guest sessions for the relay pool", targetSessions)
 
-	pool := tunnel.NewAdaptiveSessionPool(targetSessions, tunnel.PolicyStreamLeastLoaded, nil)
-	defer pool.Close()
+	pool := tunnel.NewSessionPool(targetSessions, nil)
 	tun, err := tunnel.NewTunnelWithSettings(rules, pool, cfg.Network)
 	if err != nil {
 		return err
@@ -638,7 +627,7 @@ func doMultiSessionUnboundGuestServe(ctx context.Context, cfg *auth.Config, rule
 	return set.waitForShutdown(ctx, false)
 }
 
-func startPooledGuestServer(ctx context.Context, client *api.Client, cfg *auth.Config, tun *tunnel.Tunnel, pool *tunnel.AdaptiveSessionPool, set *sessionSet, sessionID, hostname string, shareOptions guestShareOptions, rules []tunnel.Rule, policy tunnel.SecurityPolicy) (*sessionRuntime, *api.GuestShareInfo, error) {
+func startPooledGuestServer(ctx context.Context, client *api.Client, cfg *auth.Config, tun *tunnel.Tunnel, pool *tunnel.SessionPool, set *sessionSet, sessionID, hostname string, shareOptions guestShareOptions, rules []tunnel.Rule, policy tunnel.SecurityPolicy) (*sessionRuntime, *api.GuestShareInfo, error) {
 	guestSession, _, err := client.CreateUnboundGuestContext(ctx, hostname)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create unbound guest: %w", err)
@@ -655,7 +644,7 @@ func startPooledGuestServer(ctx context.Context, client *api.Client, cfg *auth.C
 		return nil, nil, err
 	}
 	rt := &sessionRuntime{id: sessionID, sig: sig, done: make(chan struct{})}
-	rt.cleanup = func() { tun.CloseStreams(pool.Pool().RemoveSession(sessionID)) }
+	rt.cleanup = func() { pool.RemoveSession(sessionID) }
 
 	if _, err := client.GuestSetDeviceControllableContext(ctx, guestSession, true); err != nil {
 		rt.close()
@@ -712,26 +701,18 @@ func startPooledGuestServer(ctx context.Context, client *api.Client, cfg *auth.C
 		}
 	})
 
-	var poolSession *tunnel.SimpleSession
-	wired := make(chan struct{})
 	p, err := peer.NewControlled(&peer.Config{
 		Network: cfg.Network,
 		Signal:  sig,
-		OnSignalData: func(data []byte) {
-			<-wired
-			handleSessionData(tun, pool.Pool(), poolSession, data)
-		},
 	})
 	if err != nil {
 		rt.close()
 		return nil, nil, fmt.Errorf("create controlled peer: %w", err)
 	}
 	rt.peer = p
-	poolSession = tunnel.NewSimpleSession(sessionID, &peerSender{peer: p}, nil)
-	close(wired)
-	p.OnFileChannelOpen(func() {
-		rt.activate(func() { pool.Pool().AddSession(poolSession) })
-		logging.Infof("[pool] controlled %s ready (sessions in pool: %d)", sessionID, pool.Pool().SessionCount())
+	p.OnControlOpen(func() {
+		rt.activate(func() { tun.AddSession(sessionID, p) })
+		logging.Infof("[pool] controlled %s ready (sessions in pool: %d)", sessionID, pool.SessionCount())
 		set.startTunnelOnce(tun, rules, policy, "multi-session reverse port forwarding active")
 	})
 
@@ -745,25 +726,10 @@ func startPooledGuestServer(ctx context.Context, client *api.Client, cfg *auth.C
 			logging.Debugf("[%s] report relay echo servers: %v", sessionID, err)
 		}
 	}
-	monitorSession(set, rt, tun, pool.Pool())
+	monitorSession(set, rt)
 	return rt, share, nil
 }
 
-// handleSessionData binds peer-initiated streams before the tunnel can reply.
-func handleSessionData(tun *tunnel.Tunnel, pool *tunnel.SessionPool, session tunnel.Session, data []byte) {
-	frame := tunnel.DecodeFrameForTunnel(data)
-	if frame == nil {
-		return
-	}
-	if frame.Type == gvpb.TypeConnect {
-		pool.BindStream(frame.RuleID, frame.StreamID, session)
-	}
-	tun.HandleFrame(frame)
-}
-
-// handlePooledPush answers one controlled-side bmsg_push for a pooled guest
-// room. It runs on the room's push queue, which serializes access to
-// currentShare.
 func handlePooledPush(client *api.Client, guestSession *api.GuestSession, sessionID, pushType, controlID, salt string, currentShare **api.GuestShareInfo, shareOptions guestShareOptions) {
 	switch pushType {
 	case "remote_control":

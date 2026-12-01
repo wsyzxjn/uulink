@@ -1,9 +1,6 @@
 package gvpb
 
-// DefaultMappingSession identifies the port-mapping namespace inside one peer
-// connection, not a global connection ID. Rule/stream IDs provide multiplexing.
-// The official protocol uses namespace 1; inventing a new value breaks interop.
-const DefaultMappingSession = "1"
+import "encoding/binary"
 
 // DefaultCapabilities encodes the negotiated feature schema observed in the
 // compatible official client. Unknown enum meanings remain documented by field
@@ -55,22 +52,12 @@ func ConnectOptions(deviceID, version string, capabilities []byte) []byte {
 	return appendFieldBytes(out, 12, []byte(version))
 }
 
-func ControlHandshake(seq, timestamp uint64, capabilities []byte) []byte {
-	if capabilities == nil {
-		capabilities = DefaultCapabilities()
-	}
-	inner := appendFieldBytes(nil, 4, capabilities)
-	var out []byte
-	if seq != 0 {
-		out = appendFieldVarint(out, 1, seq)
-	}
-	out = appendFieldVarint(out, 2, timestamp)
-	return appendFieldBytes(out, 3, inner)
+func appendFieldVarint(b []byte, field, value uint64) []byte {
+	return binary.AppendUvarint(binary.AppendUvarint(b, field<<3), value)
 }
 
-func TextHandshake(seq, timestamp uint64) []byte {
-	out := appendFieldVarint(nil, 1, seq)
-	out = appendFieldVarint(out, 2, timestamp)
-	// Field 13 contains the packed list of the two supported text message types.
-	return appendFieldBytes(out, 13, appendFieldBytes(nil, 1, []byte{1, 2}))
+func appendFieldBytes(b []byte, field uint64, value []byte) []byte {
+	b = binary.AppendUvarint(b, field<<3|2)
+	b = binary.AppendUvarint(b, uint64(len(value)))
+	return append(b, value...)
 }

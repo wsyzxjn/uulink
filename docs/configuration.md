@@ -83,9 +83,6 @@ resolved network defaults explicit in the saved file.
 | `sctp_receive_buffer_bytes` | 4194304 | 1–67108864 |
 | `sctp_min_cwnd_bytes` | 131072 | 1–16777216 |
 | `sctp_rto_max_ms` | 1500 | 1–60000 |
-| `file_buffer_bytes` | 8388608 | 65536–67108864 |
-| `file_buffer_wait_seconds` | 30 | 1–3600 |
-| `max_in_flight` | 128 | 1–4096 frames per TCP stream |
 | `session_limit` | 16 | 1–64 total sessions, including the primary |
 
 `api_timeout_seconds` controls the API HTTP client. Relay reports additionally
@@ -95,15 +92,7 @@ WebSocket handshake, initial gateway packet and namespace connection.
 `connect_timeout_seconds` and `half_close_timeout_seconds` apply to forwarded TCP
 connections. OS socket buffer sizes remain subject to the OS's own limits.
 
-`file_buffer_bytes` caps the SCTP send queue that all forwarded connections of
-one session share. Below that cap the queue is kept just above the current
-congestion window, so new connections are not stuck behind bulk transfers.
-`file_buffer_wait_seconds` bounds how long a frame waits for room in it.
-
-`max_in_flight` is this side's send window: the DATA frames one connection may
-have unacknowledged before reading from it pauses. The window is not
-negotiated, so as a receiver each connection accepts up to 4096 unacknowledged
-frames from the peer and closes when the peer goes beyond that.
+Each TCP connection has a reliable, ordered WebRTC data channel. Pion blocks writes when the shared SCTP send queue is full.
 
 `stun_servers` controls STUN discovery on the serving peer:
 
@@ -153,19 +142,18 @@ limits and may return fewer sessions.
 
 ## Developer notes: protocol constants and experiments
 
-The connection handshake is encoded from protobuf fields in
-`pkg/proto/gvpb/handshake.go`. Known device/version fields are supplied per peer;
-message timestamps and sequences are generated at runtime. The previous complete
-capture is retained only as a regression fixture. Capability overrides are local
-to a peer and do not affect other connections.
+The UU gateway's signaling handshake uses the protobuf encoder in
+`pkg/proto/gvpb/handshake.go`. ConnectOptions carries the peer's device ID,
+version and capabilities. Socket.IO allocates the ACK IDs for the control reply.
 
-Unidentified media enum values are deliberately preserved in that compatibility
-profile. In particular, ConnectOptions field 8 is still `4`: its meaning is not
-established, so it must not be inferred from the host OS. Protocol enums, field
-numbers, channel labels, framing markers and the mapping namespace `1` are
-compatibility constants. The mapping namespace is scoped to a peer; rule and
-stream IDs distinguish connections within it. Socket.IO ACK IDs are allocated
-dynamically, including the two IDs needed for the control reply sequence.
+Both tunnel endpoints must run a uulink version that supports the native
+data-channel protocol. The controller opens one `control` channel for session
+management. Either peer can open a reliable, ordered `tcp` channel for a new
+connection. Its first text message contains the target as `host:port`. The
+receiver validates the target against its local policy, dials it and replies
+`ok`. A rejected or failed dial closes that channel. Each binary message then
+carries TCP bytes, with an empty binary message marking EOF in that direction.
+The other direction can continue until its own EOF or the half-close timeout.
 
 Resource guards (response size limits, queue bounds and the maximum supported
 session count) remain bounded. TCP forwarding is still TCP-only. Minecraft LAN
@@ -173,8 +161,7 @@ discovery retains the protocol's multicast address/port. These are not arbitrary
 installation-specific values to replace automatically.
 
 Experimental commands require `go build -tags experiments ./cmd/uulink`.
-`-pck-sweep` retains its explicitly documented experimental framing and reuses
-the common capability encoder. `-mixkcp` now requires `-mixkcp-frame PATH`, where
+`-mixkcp` requires `-mixkcp-frame PATH`, where
 PATH contains a complete encoded UDP datagram supplied by the operator. A sample
 session header or first-byte value is never substituted automatically. The tool
 does not construct ciphertext from plaintext, and a reply is not classified as

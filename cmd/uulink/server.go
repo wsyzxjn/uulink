@@ -270,19 +270,11 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 		}
 	}
 
-	var tun *tunnel.Tunnel
-	wired := make(chan struct{})
-	var primarySession tunnel.Session
-	var adaptivePool *tunnel.AdaptiveSessionPool
 	p, err := peer.NewControlled(&peer.Config{
 		VersionName: cfg.Identity().VersionName,
 		Platform:    cfg.Identity().Platform,
 		Network:     cfg.Network,
 		Signal:      sig,
-		OnSignalData: func(data []byte) {
-			<-wired
-			handleSessionData(tun, adaptivePool.Pool(), primarySession, data)
-		},
 	})
 	if err != nil {
 		return fmt.Errorf("create controlled peer: %w", err)
@@ -301,34 +293,23 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 	// The controller drives pool growth: it is the side that can tell whether
 	// the connection landed on a relay. Each extra session needs a room of its
 	// own, which this side mints on request.
-	adaptivePool = tunnel.NewAdaptiveSessionPool(targetSessions, tunnel.PolicyStreamLeastLoaded, nil)
-	primarySession = tunnel.NewSimpleSession("primary", &peerSender{peer: p}, nil)
-	adaptivePool.Pool().AddSession(primarySession)
-	p.OnModeChange(adaptivePool.OnModeDetected)
-
-	tun, err = tunnel.NewTunnelWithSettings(rules, adaptivePool, cfg.Network)
+	pool := tunnel.NewSessionPool(targetSessions, nil)
+	tun, err := tunnel.NewTunnelWithSettings(rules, pool, cfg.Network)
 	if err != nil {
 		return err
 	}
 	tun.SetSecurityPolicy(policy)
-	defer attachTelemetry(ctx, p, adaptivePool, tun)()
-	close(wired)
+	defer attachTelemetry(ctx, p, pool, tun)()
+	tun.AddSession("primary", p)
+	p.OnModeChange(pool.OnModeDetected)
 
 	expandSet := newSessionSet(ctx)
 	defer expandSet.closeAll()
-	serveExpand := serveExpandRequests(p, targetSessions-1, newExpansionMinter(cfg, tun, adaptivePool, expandSet, shareOptions, policy))
-	onEarlyData := earlyDataHandler(p, tun.EnableEarlyData, false)
-	// Minting rooms takes several API round trips. It must not hold the text
-	// channel's receive path, nor this goroutine when buffered requests are
-	// replayed during registration.
-	p.OnTextMessage(func(data []byte) {
-		onEarlyData(data)
-		go serveExpand(data)
-	})
-	go announceEarlyData(expandSet.ctx, p)
+	serveExpand := serveExpandRequests(p, targetSessions-1, newExpansionMinter(cfg, tun, pool, expandSet, shareOptions, policy))
+	p.OnControlMessage(serveExpand)
 	runErr := make(chan error, 1)
 	monitorPrimary(expandSet.ctx, p, runErr)
-	p.OnFileChannelOpen(func() {
+	p.OnControlOpen(func() {
 		if len(rules) > 0 {
 			if err := tun.Start(); err != nil {
 				select {

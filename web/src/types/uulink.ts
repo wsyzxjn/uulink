@@ -36,9 +36,6 @@ export interface NetworkSettings {
   sctp_receive_buffer_bytes?: number;
   sctp_min_cwnd_bytes?: number;
   sctp_rto_max_ms?: number;
-  file_buffer_bytes?: number;
-  file_buffer_wait_seconds?: number;
-  max_in_flight?: number;
   session_limit?: number;
 }
 

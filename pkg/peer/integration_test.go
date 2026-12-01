@@ -3,6 +3,7 @@
 package peer
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/pion/stun/v3"
+	"github.com/wsyzxjn/uulink/pkg/proto/gvpb"
 	"github.com/wsyzxjn/uulink/pkg/settings"
 	"github.com/wsyzxjn/uulink/pkg/signaling"
 	"github.com/wsyzxjn/uulink/pkg/tunnel"
@@ -245,14 +247,6 @@ func otherRole(role string) string {
 	return "controller"
 }
 
-type peerFrameSender struct {
-	peer *Peer
-}
-
-func (s peerFrameSender) SendFrame(msg []byte) error {
-	return s.peer.SendSignalPB(msg)
-}
-
 func TestControllerAndControlledPeersCarrySymmetricTunnel(t *testing.T) {
 	targetLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -267,7 +261,10 @@ func TestControllerAndControlledPeersCarrySymmetricTunnel(t *testing.T) {
 			}
 			go func() {
 				defer conn.Close()
-				_, _ = io.Copy(conn, conn)
+				payload, err := io.ReadAll(conn)
+				if err == nil {
+					_, _ = conn.Write(payload)
+				}
 			}()
 		}
 	}()
@@ -325,15 +322,9 @@ func TestControllerAndControlledPeersCarrySymmetricTunnel(t *testing.T) {
 	}
 	defer controlledSignal.Close()
 
-	var controllerTunnel, controlledTunnel *tunnel.Tunnel
 	controlled, err := NewControlled(&Config{
 		Signal:  controlledSignal,
 		Network: settings.Network{},
-		OnSignalData: func(data []byte) {
-			if controlledTunnel != nil {
-				controlledTunnel.HandleMessage(data)
-			}
-		},
 	})
 	if err != nil {
 		t.Fatalf("new controlled: %v", err)
@@ -349,13 +340,8 @@ func TestControllerAndControlledPeersCarrySymmetricTunnel(t *testing.T) {
 	controller, err := NewController(&Config{
 		Signal:      controllerSignal,
 		VersionName: "5.2.1",
-		Network:     settings.Network{FileBufferBytes: 65536},
+		Network:     settings.Network{},
 		DeviceID:    "controller-device",
-		OnSignalData: func(data []byte) {
-			if controllerTunnel != nil {
-				controllerTunnel.HandleMessage(data)
-			}
-		},
 	})
 	if err != nil {
 		t.Fatalf("new controller: %v", err)
@@ -364,14 +350,9 @@ func TestControllerAndControlledPeersCarrySymmetricTunnel(t *testing.T) {
 	fake.mu.Lock()
 	options := append([]byte(nil), fake.controlOptions...)
 	fake.mu.Unlock()
-	if version, _ := pbBytes(options, 12); string(version) != "5.2.1" {
-		t.Fatalf("wrong handshake version: %q", version)
+	if !bytes.Equal(options, gvpb.ConnectOptions("controller-device", "5.2.1", nil)) {
+		t.Fatalf("control did not send the configured device and version: %x", options)
 	}
-
-	controllerFileOpen := make(chan struct{})
-	controlledFileOpen := make(chan struct{})
-	controller.OnFileChannelOpen(func() { close(controllerFileOpen) })
-	controlled.OnFileChannelOpen(func() { close(controlledFileOpen) })
 
 	if err := controller.Connect(nil); err != nil {
 		t.Fatalf("controller connect: %v", err)
@@ -383,30 +364,27 @@ func TestControllerAndControlledPeersCarrySymmetricTunnel(t *testing.T) {
 	}
 
 	select {
-	case <-controllerFileOpen:
+	case <-controller.ControlReady():
 	case <-time.After(10 * time.Second):
-		t.Fatal("timeout waiting for controller file channel")
+		t.Fatal("timeout waiting for controller control channel")
 	}
 	select {
-	case <-controlledFileOpen:
+	case <-controlled.ControlReady():
 	case <-time.After(10 * time.Second):
-		t.Fatal("timeout waiting for controlled file channel")
+		t.Fatal("timeout waiting for controlled control channel")
 	}
 
-	controllerTunnel = tunnel.NewTunnel(tunnel.Rule{
-		ID:         "3001",
-		LocalHost:  "127.0.0.1",
-		LocalPort:  0,
-		TargetHost: "127.0.0.1",
-		TargetPort: targetLn.Addr().(*net.TCPAddr).Port,
-	}, peerFrameSender{peer: controller})
-	controlledTunnel = tunnel.NewTunnel(tunnel.Rule{
-		ID:         "3002",
-		LocalHost:  "127.0.0.1",
-		LocalPort:  0,
-		TargetHost: "127.0.0.1",
-		TargetPort: targetLn.Addr().(*net.TCPAddr).Port,
-	}, peerFrameSender{peer: controlled})
+	makeTunnel := func(id string, p *Peer) *tunnel.Tunnel {
+		t.Helper()
+		tun, err := tunnel.NewTunnelWithSettings([]tunnel.Rule{{ID: id, TargetHost: "127.0.0.1", TargetPort: targetLn.Addr().(*net.TCPAddr).Port}}, tunnel.NewSessionPool(1, nil), settings.Network{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tun.AddSession("primary", p)
+		return tun
+	}
+	controllerTunnel := makeTunnel("3001", controller)
+	controlledTunnel := makeTunnel("3002", controlled)
 	defer controllerTunnel.Stop()
 	defer controlledTunnel.Stop()
 
@@ -440,6 +418,46 @@ func TestControllerAndControlledPeersCarrySymmetricTunnel(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("timeout waiting for bidirectional tunnel echoes")
 		}
+	}
+
+	// Only the denied connection is closed. The same peer can immediately
+	// carry an allowed connection without another signaling handshake.
+	controlledTunnel.SetSecurityPolicy(tunnel.SecurityPolicy{AllowedPorts: map[int]bool{}})
+	rejected, err := net.DialTimeout("tcp", listenerAddr.String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rejected.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = rejected.Write([]byte("denied"))
+	var one [1]byte
+	_, err = rejected.Read(one[:])
+	rejected.Close()
+	if err == nil {
+		t.Fatal("denied connection returned data")
+	}
+	if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+		t.Fatal("rejected connection timed out instead of closing")
+	}
+	controlledTunnel.SetSecurityPolicy(tunnel.SecurityPolicy{})
+	echoThroughTunnel(t, listenerAddr.String(), "allowed again", echoes)
+	if got := <-echoes; got != "allowed again" {
+		t.Fatalf("after rejection: %q", got)
+	}
+
+	// A control message sent before the handler is installed stays on its
+	// own channel; forwarding does not consume it.
+	if err := controller.SendControl([]byte("control-test")); err != nil {
+		t.Fatal(err)
+	}
+	controlReply := make(chan string, 1)
+	controlled.OnControlMessage(func(data []byte) { controlReply <- string(data) })
+	select {
+	case got := <-controlReply:
+		if got != "control-test" {
+			t.Fatalf("control payload %q", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("lost early control message")
 	}
 
 	routedToController := false
@@ -489,6 +507,10 @@ func echoThroughTunnel(t *testing.T, address, payload string, result chan<- stri
 		case result <- "write error: " + err.Error():
 		default:
 		}
+		return
+	}
+	if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+		result <- err.Error()
 		return
 	}
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
