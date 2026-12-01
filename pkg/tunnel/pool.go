@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/pion/datachannel"
 	"github.com/wsyzxjn/uulink/pkg/logging"
@@ -15,8 +16,14 @@ type TCPPeer interface {
 	OnTCP(func(datachannel.ReadWriteCloserDeadliner))
 }
 
+type datagramPeer interface {
+	OpenUDP(context.Context, string) (datachannel.ReadWriteCloserDeadliner, error)
+	OnUDP(func(string, datachannel.ReadWriteCloserDeadliner))
+}
+
 type session struct {
 	id     string
+	slot   int
 	peer   TCPPeer
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -25,6 +32,7 @@ type session struct {
 
 type SessionInfo struct {
 	ID            string
+	Slot          int
 	ActiveStreams int64
 	Peer          TCPPeer
 }
@@ -34,7 +42,7 @@ func (p *SessionPool) Sessions() []SessionInfo {
 	defer p.mu.Unlock()
 	result := make([]SessionInfo, 0, len(p.sessions))
 	for _, entry := range p.sessions {
-		result = append(result, SessionInfo{ID: entry.id, ActiveStreams: entry.active.Load(), Peer: entry.peer})
+		result = append(result, SessionInfo{ID: entry.id, Slot: entry.slot, ActiveStreams: entry.active.Load(), Peer: entry.peer})
 	}
 	return result
 }
@@ -52,19 +60,45 @@ func NewSessionPool(target int, expand func(int) error) *SessionPool {
 	return &SessionPool{target: target, expand: expand}
 }
 
-func (p *SessionPool) acquire() *session {
+func (p *SessionPool) acquireSlot(slot int) *session {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var best *session
+	var bestDelay time.Duration
+	var bestStalled bool
+	var bestLoad int64
 	for _, s := range p.sessions {
-		if best == nil || s.active.Load() < best.active.Load() {
+		if slot != 0 && s.slot != slot {
+			continue
+		}
+		var delay time.Duration
+		var stalled bool
+		if quality, ok := s.peer.(interface{ PathQuality() (time.Duration, bool) }); ok && slot == 0 && len(p.sessions) > 1 {
+			delay, stalled = quality.PathQuality()
+		}
+		load := s.active.Load()
+		if best == nil || (bestStalled && !stalled) ||
+			(stalled == bestStalled && (load < bestLoad || load == bestLoad && delay > 0 && bestDelay > 0 && delay < bestDelay)) {
 			best = s
+			bestDelay, bestStalled, bestLoad = delay, stalled, load
 		}
 	}
 	if best != nil {
 		best.active.Add(1)
 	}
 	return best
+}
+
+func (p *SessionPool) add(s *session) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for slot := 1; ; slot++ {
+		if !slices.ContainsFunc(p.sessions, func(existing *session) bool { return existing.slot == slot }) {
+			s.slot = slot
+			break
+		}
+	}
+	p.sessions = append(p.sessions, s)
 }
 
 func (p *SessionPool) RemoveSession(id string) {

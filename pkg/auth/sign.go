@@ -211,6 +211,8 @@ func knownConfigKeys() []string {
 // PortMapping declares one UULink listener and its peer-side target.
 // Supports both single ports (int) and ranges (string, e.g. "9000-9010").
 type PortMapping struct {
+	Protocol    string `json:"protocol,omitempty"`
+	SessionSlot int    `json:"session_slot,omitempty"`
 	RuleID      string `json:"rule_id,omitempty"`
 	LocalHost   string `json:"local_host,omitempty"`
 	LocalPort   int    `json:"local_port,omitempty"`
@@ -225,6 +227,12 @@ type PortMapping struct {
 // local_port/remote_port, so a rewritten config still looks like the user's.
 func (m PortMapping) MarshalJSON() ([]byte, error) {
 	out := map[string]any{}
+	if m.Protocol != "" {
+		out["protocol"] = m.Protocol
+	}
+	if m.SessionSlot != 0 {
+		out["session_slot"] = m.SessionSlot
+	}
 	if m.RuleID != "" {
 		out["rule_id"] = m.RuleID
 	}
@@ -255,6 +263,8 @@ func (m PortMapping) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON supports local_port and remote_port as either int or string range.
 func (m *PortMapping) UnmarshalJSON(data []byte) error {
 	var raw struct {
+		Protocol    string `json:"protocol"`
+		SessionSlot int    `json:"session_slot"`
 		RuleID      string `json:"rule_id"`
 		LocalHost   string `json:"local_host"`
 		LocalPort   any    `json:"local_port"`
@@ -267,6 +277,8 @@ func (m *PortMapping) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+	m.Protocol = raw.Protocol
+	m.SessionSlot = raw.SessionSlot
 	m.RuleID = raw.RuleID
 	m.LocalHost = raw.LocalHost
 	m.RemoteHost = raw.RemoteHost

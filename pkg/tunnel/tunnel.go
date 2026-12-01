@@ -23,11 +23,13 @@ import (
 
 // Rule describes one local listener and the target reachable by the peer.
 type Rule struct {
-	ID         string
-	LocalHost  string
-	LocalPort  int
-	TargetHost string
-	TargetPort int
+	ID          string
+	Protocol    string
+	SessionSlot int
+	LocalHost   string
+	LocalPort   int
+	TargetHost  string
+	TargetPort  int
 }
 
 const maxTargetHostLen = 253
@@ -239,6 +241,7 @@ type Stats struct {
 	TotalStreams  uint64 `json:"total_streams"`
 	BytesSent     uint64 `json:"bytes_sent"`
 	BytesReceived uint64 `json:"bytes_received"`
+	UDPDropped    uint64 `json:"udp_ingress_dropped"`
 }
 
 // Tunnel owns the listeners and the TCP connections carried by its peers.
@@ -246,7 +249,7 @@ type Tunnel struct {
 	network        settings.Network
 	pool           *SessionPool
 	rules          map[string]Rule
-	listeners      map[string]net.Listener
+	listeners      map[string]mappingListener
 	mu             sync.Mutex
 	ctx            context.Context
 	cancel         context.CancelFunc
@@ -255,6 +258,12 @@ type Tunnel struct {
 	totalStreams   atomic.Uint64
 	bytesSent      atomic.Uint64
 	bytesReceived  atomic.Uint64
+	udpDropped     atomic.Uint64
+}
+
+type mappingListener interface {
+	io.Closer
+	Addr() net.Addr
 }
 
 // NewTunnelWithSettings validates tuning before creating listeners or streams.
@@ -268,7 +277,7 @@ func NewTunnelWithSettings(rules []Rule, pool *SessionPool, network settings.Net
 		network:   network,
 		pool:      pool,
 		rules:     make(map[string]Rule, len(rules)),
-		listeners: make(map[string]net.Listener, len(rules)),
+		listeners: make(map[string]mappingListener, len(rules)),
 		ctx:       ctx,
 		cancel:    cancel,
 	}
@@ -282,6 +291,17 @@ func NewTunnelWithSettings(rules []Rule, pool *SessionPool, network settings.Net
 		}
 		if rule.LocalHost == "" {
 			rule.LocalHost = "127.0.0.1"
+		}
+		if rule.Protocol == "" {
+			rule.Protocol = "tcp"
+		}
+		if rule.Protocol != "tcp" && rule.Protocol != "udp" {
+			cancel()
+			return nil, fmt.Errorf("unknown mapping protocol %q", rule.Protocol)
+		}
+		if rule.SessionSlot < 0 || rule.SessionSlot > network.SessionLimit {
+			cancel()
+			return nil, fmt.Errorf("rule %s: session_slot exceeds the configured session range", rule.ID)
 		}
 		t.rules[rule.ID] = rule
 	}
@@ -305,11 +325,21 @@ func (t *Tunnel) Start() error {
 	}
 	sort.Strings(ids)
 
-	opened := make(map[string]net.Listener, len(ids))
+	opened := make(map[string]mappingListener, len(ids))
 	for _, id := range ids {
 		rule := t.rules[id]
 		addr := net.JoinHostPort(rule.LocalHost, strconv.Itoa(rule.LocalPort))
-		ln, err := net.Listen("tcp", addr)
+		var ln mappingListener
+		var err error
+		if rule.Protocol == "udp" {
+			var packetConn net.PacketConn
+			packetConn, err = net.ListenPacket("udp", addr)
+			if err == nil {
+				ln = &udpListener{UDPConn: packetConn.(*net.UDPConn)}
+			}
+		} else {
+			ln, err = net.Listen("tcp", addr)
+		}
 		if err != nil {
 			for _, openedLn := range opened {
 				openedLn.Close()
@@ -324,7 +354,11 @@ func (t *Tunnel) Start() error {
 		t.listeners[id] = ln
 		logging.Infof("[tunnel] rule %s: listening on %s -> peer-target %s:%d",
 			rule.ID, ln.Addr().String(), rule.TargetHost, rule.TargetPort)
-		go t.acceptLoop(rule, ln)
+		if datagrams, ok := ln.(*udpListener); ok {
+			go t.serveUDP(rule, datagrams.UDPConn)
+		} else {
+			go t.acceptLoop(rule, ln.(net.Listener))
+		}
 	}
 	return nil
 }
@@ -359,6 +393,7 @@ func (t *Tunnel) Stats() Stats {
 		TotalStreams:  t.totalStreams.Load(),
 		BytesSent:     t.bytesSent.Load(),
 		BytesReceived: t.bytesReceived.Load(),
+		UDPDropped:    t.udpDropped.Load(),
 	}
 }
 
@@ -376,9 +411,14 @@ func (t *Tunnel) AddSession(id string, peer TCPPeer) {
 		defer s.active.Add(-1)
 		t.acceptChannel(ctx, ch)
 	})
-	t.pool.mu.Lock()
-	t.pool.sessions = append(t.pool.sessions, s)
-	t.pool.mu.Unlock()
+	if datagrams, ok := peer.(datagramPeer); ok {
+		datagrams.OnUDP(func(target string, ch datachannel.ReadWriteCloserDeadliner) {
+			s.active.Add(1)
+			defer s.active.Add(-1)
+			t.acceptUDP(ctx, target, ch)
+		})
+	}
+	t.pool.add(s)
 }
 
 func (t *Tunnel) Stop() {
@@ -396,7 +436,7 @@ func (t *Tunnel) acceptLoop(rule Rule, listener net.Listener) {
 		if err != nil {
 			return
 		}
-		s := t.pool.acquire()
+		s := t.pool.acquireSlot(rule.SessionSlot)
 		if s == nil {
 			_ = conn.Close()
 			continue
@@ -441,25 +481,32 @@ func (t *Tunnel) acceptChannel(ctx context.Context, ch datachannel.ReadWriteClos
 	if err != nil || !text {
 		return
 	}
-	host, portString, err := net.SplitHostPort(string(buf[:n]))
-	if err != nil {
-		return
-	}
-	port, err := strconv.Atoi(portString)
-	t.mu.Lock()
-	policy := t.securityPolicy
-	t.mu.Unlock()
-	if err != nil || policy.ValidateTarget(host, port) != nil {
-		return
-	}
-	dialer := net.Dialer{Timeout: time.Duration(t.network.ConnectTimeoutSeconds) * time.Second}
-	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	conn, err := t.dialTarget(ctx, "tcp", string(buf[:n]))
 	if err != nil {
 		logging.Debugf("[tunnel] dial target: %v", err)
 		return
 	}
 	defer conn.Close()
 	t.bridge(ctx, conn, ch)
+}
+
+func (t *Tunnel) dialTarget(ctx context.Context, network, target string) (net.Conn, error) {
+	host, portString, err := net.SplitHostPort(target)
+	if err != nil {
+		return nil, err
+	}
+	port, err := strconv.Atoi(portString)
+	if err != nil {
+		return nil, err
+	}
+	t.mu.Lock()
+	policy := t.securityPolicy
+	t.mu.Unlock()
+	if err := policy.ValidateTarget(host, port); err != nil {
+		return nil, err
+	}
+	dialer := net.Dialer{Timeout: time.Duration(t.network.ConnectTimeoutSeconds) * time.Second}
+	return dialer.DialContext(ctx, network, net.JoinHostPort(host, strconv.Itoa(port)))
 }
 
 // closeChannel resets the outbound SCTP stream and drains inbound chunks until

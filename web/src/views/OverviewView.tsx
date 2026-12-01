@@ -419,8 +419,10 @@ export function OverviewView({
                               <tr>
                                 <th scope="col">会话</th>
                                 <th scope="col">选中路径（本地 → 对端）</th>
+                                <th scope="col">选路依据</th>
                                 <th scope="col">活跃流</th>
                                 <th scope="col">SCTP RTT</th>
+                                <th scope="col">探测超时 / 总数</th>
                                 <th scope="col">发送窗口</th>
                                 <th scope="col">ICE 收 / 发</th>
                               </tr>
@@ -428,10 +430,19 @@ export function OverviewView({
                             <tbody>
                               {tunnel.session_stats.map((session) => (
                                 <tr key={session.id}>
-                                  <th scope="row">{session.id}</th>
+                                  <th scope="row">{session.slot ? `${session.slot} · ` : ''}{session.id}</th>
                                   <td>{session.local_addr ?? '—'} → {session.remote_addr ?? '—'}</td>
+                                  <td>{session.ice ? ({
+                                    server_requires_relay: '服务端要求中继',
+                                    local_relay_policy: '本端要求中继',
+                                    direct_checks_failed: '直连检查全部失败',
+                                    ice_selected_relay: 'ICE 选中中继',
+                                    direct: '已直连',
+                                    no_selected_pair: '尚未选定路径',
+                                  }[session.ice.route] ?? session.ice.route) : '—'}</td>
                                   <td>{session.active_streams}</td>
                                   <td>{formatRTT(session.sctp?.smoothed_rtt_ms) || '—'}</td>
+                                  <td>{session.probe ? `${session.probe.timeouts} / ${session.probe.samples}` : '—'}</td>
                                   <td>{session.sctp ? formatBytes(session.sctp.congestion_window_bytes) : '—'}</td>
                                   <td>{formatBytes(session.bytes_received ?? 0)} / {formatBytes(session.bytes_sent ?? 0)}</td>
                                 </tr>

@@ -13,6 +13,7 @@ type telemetryContextKey struct{}
 
 type sessionTelemetry struct {
 	ID            string `json:"id"`
+	Slot          int    `json:"slot"`
 	ActiveStreams int64  `json:"active_streams"`
 	peer.ConnectionStats
 }
@@ -25,6 +26,7 @@ type tunnelTelemetrySnapshot struct {
 	ActiveSessions int                `json:"active_sessions"`
 	ActiveStreams  int                `json:"active_streams"`
 	TotalStreams   uint64             `json:"total_streams"`
+	UDPDropped     uint64             `json:"udp_ingress_dropped"`
 	BytesSent      uint64             `json:"bytes_sent"`
 	BytesReceived  uint64             `json:"bytes_received"`
 	TxBps          uint64             `json:"tx_bps"`
@@ -100,7 +102,7 @@ func (s *tunnelTelemetrySink) snapshot() tunnelTelemetrySnapshot {
 	var primaryInPool bool
 	if pool != nil {
 		for _, info := range pool.Sessions() {
-			item := sessionTelemetry{ID: info.ID, ActiveStreams: info.ActiveStreams}
+			item := sessionTelemetry{ID: info.ID, Slot: info.Slot, ActiveStreams: info.ActiveStreams}
 			if provider, ok := info.Peer.(interface{ ConnectionStats() peer.ConnectionStats }); ok {
 				item.ConnectionStats = provider.ConnectionStats()
 			}
@@ -142,6 +144,7 @@ func (s *tunnelTelemetrySink) snapshot() tunnelTelemetrySnapshot {
 		ts := tun.Stats()
 		out.ActiveStreams = ts.ActiveStreams
 		out.TotalStreams = ts.TotalStreams
+		out.UDPDropped = ts.UDPDropped
 		out.BytesSent = ts.BytesSent
 		out.BytesReceived = ts.BytesReceived
 	}

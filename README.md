@@ -1,6 +1,6 @@
 # uulink
 
-uulink is a lightweight TCP port forwarding tool built on the NetEase UU Remote network. It establishes stable point-to-point (P2P) TCP tunnels between devices across private networks with uulink running on both endpoints.
+uulink forwards TCP connections and UDP datagrams between devices running uulink over the NetEase UU Remote network.
 
 ## Use Cases
 
@@ -482,7 +482,7 @@ Protocol experiments are excluded from normal builds. See the [developer notes](
 
 `-transport relay` is a controller-only hard requirement: the controller accepts only TURN relay candidates and fails if no TURN server or relay connection is available. The serving commands have no `-transport` flag; a server-side relay requirement is represented by the signaling response, not by a local server flag.
 
-For automatic relay pooling, use `share serve -custom` on the server and join its single share with a logged-in controller. Auto mode is the default and uses a default cap of `4` sessions; set `-sessions 8` on both ends for a larger cap. The default limit is 16; `network.session_limit` can raise it to 64 on both ends. The primary share stays stable while additional rooms are created automatically. If expansion is unavailable, the primary session continues forwarding. Each TCP connection stays on one session, so more sessions benefit multiple concurrent connections, not a single download connection.
+For automatic relay pooling, use `share serve -custom` on the server and join its single share with a logged-in controller. Auto mode uses a default cap of `4` sessions. Set `-sessions 8` on both ends for a larger cap. The default limit is 16 and `network.session_limit` can raise it to 64 on both ends. Additional rooms join the primary share as they become ready. Each native port-forward connection uses one session. For single-connection bonding or a WireGuard TUN over UDP, see [transport mappings](docs/configuration.md#transport-mappings).
 
 `share serve -sessions N` also supports preparing rooms up front and printing comma-separated share IDs and codes. Pass all pairs to `share join` on the controller. These temporary room identities change after a restart.
 

@@ -167,6 +167,8 @@ type Peer struct {
 	controlHandlerReady    chan struct{}
 	tcpHandler             func(datachannel.ReadWriteCloserDeadliner)
 	tcpHandlerReady        chan struct{}
+	udpHandler             func(string, datachannel.ReadWriteCloserDeadliner)
+	udpHandlerReady        chan struct{}
 	mu                     sync.Mutex
 	onICEConnected         func()
 	onModeChange           func(string)
@@ -184,6 +186,7 @@ type Peer struct {
 	selectedPair      *webrtc.ICECandidatePair
 	statsDone         chan struct{}
 	statsRunning      bool
+	pathProbe         PathProbeStats
 	restartRequested  chan struct{}
 	restartOnce       sync.Once
 }
@@ -211,6 +214,7 @@ func newPeer(signal *signaling.Client, network settings.Network) *Peer {
 		controlReady:        make(chan struct{}),
 		controlHandlerReady: make(chan struct{}),
 		tcpHandlerReady:     make(chan struct{}),
+		udpHandlerReady:     make(chan struct{}),
 		restartRequested:    make(chan struct{}),
 		statsDone:           make(chan struct{}),
 	}
@@ -876,14 +880,25 @@ func (p *Peer) SelectedPairMode() string {
 
 // ConnectionStats summarizes the active ICE candidate pair and transport telemetry.
 type ConnectionStats struct {
-	State         string     `json:"state,omitempty"`
-	Mode          string     `json:"mode,omitempty"`
-	RTTMs         float64    `json:"rtt_ms,omitempty"`
-	BytesSent     uint64     `json:"bytes_sent,omitempty"`
-	BytesReceived uint64     `json:"bytes_received,omitempty"`
-	LocalAddr     string     `json:"local_addr,omitempty"`
-	RemoteAddr    string     `json:"remote_addr,omitempty"`
-	SCTP          *SCTPStats `json:"sctp,omitempty"`
+	State         string          `json:"state,omitempty"`
+	Mode          string          `json:"mode,omitempty"`
+	RTTMs         float64         `json:"rtt_ms,omitempty"`
+	BytesSent     uint64          `json:"bytes_sent,omitempty"`
+	BytesReceived uint64          `json:"bytes_received,omitempty"`
+	LocalAddr     string          `json:"local_addr,omitempty"`
+	RemoteAddr    string          `json:"remote_addr,omitempty"`
+	SCTP          *SCTPStats      `json:"sctp,omitempty"`
+	ICE           *ICEDiagnostics `json:"ice,omitempty"`
+	Probe         *PathProbeStats `json:"probe,omitempty"`
+}
+
+type ICEDiagnostics struct {
+	Route           string `json:"route"`
+	DirectPairs     int    `json:"direct_pairs"`
+	DirectFailed    int    `json:"direct_failed"`
+	DirectSucceeded int    `json:"direct_succeeded"`
+	PacketsSent     uint32 `json:"packets_sent"`
+	PacketsReceived uint32 `json:"packets_received"`
 }
 
 type SCTPStats struct {
@@ -899,7 +914,78 @@ func (p *Peer) ConnectionStats() ConnectionStats {
 	pc := p.pc
 	pair := p.selectedPair
 	p.mu.Unlock()
-	return connectionStats(pc, pair)
+	stats := p.statsForPair(pc, pair)
+	p.mu.Lock()
+	probe := p.pathProbe
+	p.mu.Unlock()
+	if probe.Samples > 0 {
+		stats.Probe = &probe
+	}
+	return stats
+}
+
+func (p *Peer) statsForPair(pc *webrtc.PeerConnection, pair *webrtc.ICECandidatePair) ConnectionStats {
+	stats := connectionStats(pc, pair)
+	if pc == nil || pc.ConnectionState() == webrtc.PeerConnectionStateClosed {
+		return stats
+	}
+	if stats.ICE == nil {
+		stats.ICE = &ICEDiagnostics{}
+	}
+	stats.ICE.diagnose(pc.GetStats(), stats.Mode, p.transportMode, p.ack != nil && p.ack.ForceRelay)
+	return stats
+}
+
+func (diag *ICEDiagnostics) diagnose(report webrtc.StatsReport, mode string, policy TransportMode, forced bool) {
+	for _, item := range report {
+		pair, ok := item.(webrtc.ICECandidatePairStats)
+		if !ok {
+			continue
+		}
+		local, localOK := report[pair.LocalCandidateID].(webrtc.ICECandidateStats)
+		remote, remoteOK := report[pair.RemoteCandidateID].(webrtc.ICECandidateStats)
+		if !localOK || !remoteOK || local.CandidateType == webrtc.ICECandidateTypeRelay || remote.CandidateType == webrtc.ICECandidateTypeRelay {
+			continue
+		}
+		diag.DirectPairs++
+		switch pair.State {
+		case webrtc.StatsICECandidatePairStateFailed:
+			diag.DirectFailed++
+		case webrtc.StatsICECandidatePairStateSucceeded:
+			diag.DirectSucceeded++
+		}
+	}
+	switch {
+	case forced:
+		diag.Route = "server_requires_relay"
+	case policy == TransportRelay:
+		diag.Route = "local_relay_policy"
+	case mode == "direct":
+		diag.Route = "direct"
+	case diag.DirectPairs > 0 && diag.DirectFailed == diag.DirectPairs:
+		diag.Route = "direct_checks_failed"
+	case mode == "relay":
+		diag.Route = "ice_selected_relay"
+	default:
+		diag.Route = "no_selected_pair"
+	}
+}
+
+func (p *Peer) PathQuality() (delay time.Duration, stalled bool) {
+	p.mu.Lock()
+	pc := p.pc
+	p.mu.Unlock()
+	if pc == nil || pc.SCTP() == nil {
+		return 0, false
+	}
+	transport := pc.SCTP()
+	stats := transport.Stats()
+	if stats.CongestionWindow == 0 {
+		return 0, false
+	}
+	buffered := transport.BufferedAmount()
+	turns := 1 + float64(buffered)/float64(stats.CongestionWindow)
+	return time.Duration(stats.SmoothedRoundTripTime * turns * float64(time.Second)), buffered > 0 && stats.ReceiverWindow == 0
 }
 
 func connectionStats(pc *webrtc.PeerConnection, pair *webrtc.ICECandidatePair) ConnectionStats {
@@ -926,6 +1012,7 @@ func connectionStats(pc *webrtc.PeerConnection, pair *webrtc.ICECandidatePair) C
 		}
 		out.BytesSent = stats.BytesSent
 		out.BytesReceived = stats.BytesReceived
+		out.ICE = &ICEDiagnostics{PacketsSent: stats.PacketsSent, PacketsReceived: stats.PacketsReceived}
 	}
 	if stats := transport.Stats(); stats.MTU > 0 {
 		out.SCTP = &SCTPStats{
@@ -1019,7 +1106,10 @@ func (p *Peer) logConnectionStats(pc *webrtc.PeerConnection, role string) {
 	p.mu.Lock()
 	pair := p.selectedPair
 	p.mu.Unlock()
-	stats := connectionStats(pc, pair)
+	stats := p.statsForPair(pc, pair)
+	if stats.ICE != nil {
+		logging.Debugf("[%s peer] ICE route=%s direct_pairs=%d failed=%d succeeded=%d", role, stats.ICE.Route, stats.ICE.DirectPairs, stats.ICE.DirectFailed, stats.ICE.DirectSucceeded)
+	}
 	if stats.Mode == "" {
 		return
 	}

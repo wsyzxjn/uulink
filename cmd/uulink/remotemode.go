@@ -100,10 +100,12 @@ func publishShareInfo(ctx context.Context, publishURL, secret string, share *api
 		// The publishing side is the server; its listener targets are the
 		// ports a client should expose locally, so the mapping is mirrored.
 		payload.Mappings = append(payload.Mappings, auth.PortMapping{
-			LocalHost:  rule.LocalHost,
-			LocalPort:  rule.LocalPort,
-			RemoteHost: rule.TargetHost,
-			RemotePort: rule.TargetPort,
+			Protocol:    rule.Protocol,
+			SessionSlot: rule.SessionSlot,
+			LocalHost:   rule.LocalHost,
+			LocalPort:   rule.LocalPort,
+			RemoteHost:  rule.TargetHost,
+			RemotePort:  rule.TargetPort,
 		})
 	}
 	if err := remoteconfig.PublishContext(ctx, publishURL, secret, payload, 10*time.Second); err != nil {

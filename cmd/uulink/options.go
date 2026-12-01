@@ -36,7 +36,7 @@ func (m *mappingFlags) bind(fs *flag.FlagSet) {
 	fs.StringVar(&m.localHost, "local-host", "127.0.0.1", "local address to listen on")
 	fs.StringVar(&m.remotePort, "remote-port", "", "remote target port or port range (e.g. 8080 or 9000-9010)")
 	fs.StringVar(&m.remoteHost, "remote-host", "127.0.0.1", "remote target host")
-	fs.StringVar(&m.mapping, "mapping", "", "port forwarding rule or range (e.g. 8080:8080 or 9000-9010:8000-8010)")
+	fs.StringVar(&m.mapping, "mapping", "", "port forwarding rule or range (e.g. 8080:8080 or udp/5353:53)")
 	fs.StringVar(&m.ruleID, "rule-id", "", "registered rule ID on the remote device (must match)")
 }
 
@@ -311,8 +311,8 @@ func configuredRules(cfg *auth.Config, ruleIDFlag, mappingFlag, localHost, cliLo
 
 func logActiveMappings(prefix string, rules []tunnel.Rule) {
 	for _, rule := range rules {
-		logging.Infof("%s: %s:%d -> peer-target %s:%d (rule %s)",
-			prefix, rule.LocalHost, rule.LocalPort, rule.TargetHost, rule.TargetPort, rule.ID)
+		logging.Infof("%s: %s %s:%d -> peer-target %s:%d (rule %s)",
+			prefix, rule.Protocol, rule.LocalHost, rule.LocalPort, rule.TargetHost, rule.TargetPort, rule.ID)
 	}
 }
 

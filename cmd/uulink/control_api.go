@@ -60,6 +60,7 @@ type managedTunnel struct {
 	ActiveSessions int                `json:"active_sessions"`
 	ActiveStreams  int                `json:"active_streams"`
 	TotalStreams   uint64             `json:"total_streams"`
+	UDPDropped     uint64             `json:"udp_ingress_dropped"`
 	BytesSent      uint64             `json:"bytes_sent"`
 	BytesReceived  uint64             `json:"bytes_received"`
 	TxBps          uint64             `json:"tx_bps"`
@@ -967,6 +968,7 @@ func (s *dashboardServer) handleTunnels(w http.ResponseWriter, r *http.Request) 
 				cp.ActiveSessions = snap.ActiveSessions
 				cp.ActiveStreams = snap.ActiveStreams
 				cp.TotalStreams = snap.TotalStreams
+				cp.UDPDropped = snap.UDPDropped
 				cp.BytesSent = snap.BytesSent
 				cp.BytesReceived = snap.BytesReceived
 				cp.TxBps = snap.TxBps

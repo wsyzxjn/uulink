@@ -7,6 +7,8 @@ export type NavTab =
   | 'settings';
 
 export interface PortMapping {
+  protocol?: 'tcp' | 'udp';
+  session_slot?: number;
   rule_id?: string;
   local_host?: string;
   local_port?: number | string;
@@ -17,6 +19,8 @@ export interface PortMapping {
 
 export interface TunnelRule {
   ID: string;
+  Protocol?: 'tcp' | 'udp';
+  SessionSlot?: number;
   LocalHost: string;
   LocalPort: number;
   TargetHost: string;
@@ -33,6 +37,8 @@ export interface NetworkSettings {
   half_close_timeout_seconds?: number;
   keepalive_seconds?: number;
   udp_buffer_bytes?: number;
+  udp_idle_timeout_seconds?: number;
+  path_probe_interval_seconds?: number;
   sctp_receive_buffer_bytes?: number;
   sctp_min_cwnd_bytes?: number;
   sctp_cwnd_ca_step_bytes?: number;
@@ -122,6 +128,16 @@ interface SCTPStats {
 
 interface SessionTelemetry {
   id: string;
+  probe?: { samples: number; timeouts: number; last_rtt_ms?: number };
+  slot?: number;
+  ice?: {
+    route: string;
+    direct_pairs: number;
+    direct_failed: number;
+    direct_succeeded: number;
+    packets_sent: number;
+    packets_received: number;
+  };
   active_streams: number;
   local_addr?: string;
   remote_addr?: string;
@@ -158,6 +174,7 @@ export interface ManagedTunnel {
   active_sessions?: number;
   active_streams?: number;
   total_streams?: number;
+  udp_ingress_dropped?: number;
   bytes_sent?: number;
   bytes_received?: number;
   tx_bps?: number;

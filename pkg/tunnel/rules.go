@@ -3,8 +3,10 @@ package tunnel
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/wsyzxjn/uulink/pkg/auth"
+	"github.com/wsyzxjn/uulink/pkg/settings"
 )
 
 // CLIMapping holds the command-line mapping flags that accompany configured
@@ -42,18 +44,30 @@ func BuildRules(mappings []auth.PortMapping, cli CLIMapping) ([]Rule, error) {
 		rules = append(rules, rule)
 		return nil
 	}
-	appendPairs := func(pairs []PortPair, ruleID, localHost, remoteHost string) error {
+	appendPairs := func(pairs []PortPair, ruleID, localHost, remoteHost, protocol string, slot int) error {
+		switch protocol {
+		case "", "tcp":
+			protocol = "tcp"
+		case "udp":
+		default:
+			return fmt.Errorf("unknown mapping protocol %q (want tcp or udp)", protocol)
+		}
+		if slot < 0 || slot > settings.HardSessionLimit {
+			return fmt.Errorf("session_slot must be between 0 and %d", settings.HardSessionLimit)
+		}
 		for _, pair := range pairs {
 			id := ruleID
 			if len(pairs) > 1 {
 				id = "" // generate unique numeric rule IDs across ranges
 			}
 			if err := appendRule(Rule{
-				ID:         id,
-				LocalHost:  localHost,
-				LocalPort:  pair.LocalPort,
-				TargetHost: remoteHost,
-				TargetPort: pair.RemotePort,
+				ID:          id,
+				Protocol:    protocol,
+				SessionSlot: slot,
+				LocalHost:   localHost,
+				LocalPort:   pair.LocalPort,
+				TargetHost:  remoteHost,
+				TargetPort:  pair.RemotePort,
 			}); err != nil {
 				return err
 			}
@@ -94,17 +108,21 @@ func BuildRules(mappings []auth.PortMapping, cli CLIMapping) ([]Rule, error) {
 		if err != nil {
 			return nil, fmt.Errorf("mapping rule: %w", err)
 		}
-		if err := appendPairs(pairs, mapping.RuleID, localHost, remoteHost); err != nil {
+		if err := appendPairs(pairs, mapping.RuleID, localHost, remoteHost, mapping.Protocol, mapping.SessionSlot); err != nil {
 			return nil, err
 		}
 	}
 
 	if cli.Mapping != "" {
-		pairs, err := ParsePortMappingSpec(cli.Mapping)
+		protocol, spec, prefixed := strings.Cut(cli.Mapping, "/")
+		if !prefixed {
+			protocol, spec = "tcp", cli.Mapping
+		}
+		pairs, err := ParsePortMappingSpec(spec)
 		if err != nil {
 			return nil, fmt.Errorf("-mapping: %w", err)
 		}
-		if err := appendPairs(pairs, cli.RuleID, cli.LocalHost, cli.RemoteHost); err != nil {
+		if err := appendPairs(pairs, cli.RuleID, cli.LocalHost, cli.RemoteHost, protocol, 0); err != nil {
 			return nil, err
 		}
 	}
@@ -120,7 +138,7 @@ func BuildRules(mappings []auth.PortMapping, cli CLIMapping) ([]Rule, error) {
 		if err != nil {
 			return nil, fmt.Errorf("cli port mapping: %w", err)
 		}
-		if err := appendPairs(pairs, cli.RuleID, cli.LocalHost, cli.RemoteHost); err != nil {
+		if err := appendPairs(pairs, cli.RuleID, cli.LocalHost, cli.RemoteHost, "tcp", 0); err != nil {
 			return nil, err
 		}
 	}

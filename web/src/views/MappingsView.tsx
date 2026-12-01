@@ -99,20 +99,21 @@ const PRESETS: {
 function mappingEndpoints(mapping: PortMapping): { local: string; remote: string; localKey: string } {
   const localHost = mapping.local_host || '127.0.0.1';
   const remoteHost = mapping.remote_host || '127.0.0.1';
+  const protocol = mapping.protocol ?? 'tcp';
 
   if (mapping.range) {
     const [localRange, remoteRange] = mapping.range.split(':');
     return {
       local: `${localHost}:${localRange || mapping.range}`,
       remote: remoteRange ? `${remoteHost}:${remoteRange}` : remoteHost,
-      localKey: String(localRange || mapping.range),
+      localKey: `${protocol}/${localHost}:${localRange || mapping.range}`,
     };
   }
 
   return {
     local: `${localHost}:${String(mapping.local_port ?? '')}`,
     remote: `${remoteHost}:${String(mapping.remote_port ?? '')}`,
-    localKey: String(mapping.local_port ?? ''),
+    localKey: `${protocol}/${localHost}:${mapping.local_port ?? ''}`,
   };
 }
 
@@ -133,6 +134,8 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
   const [remotePort, setRemotePort] = useState('8080');
   const [compactRange, setCompactRange] = useState('9000-9005:8000-8005');
   const [ruleId, setRuleId] = useState('');
+  const [protocol, setProtocol] = useState<'tcp' | 'udp'>('tcp');
+  const [sessionSlot, setSessionSlot] = useState('');
 
   const resetFromConfig = (source: ConfigPayload | null) => {
     if (!source) return;
@@ -165,6 +168,8 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
 
   const openCreateDialog = () => {
     setEditingIndex(null);
+    setProtocol('tcp');
+    setSessionSlot('');
     setRuleMode('single');
     setLocalHost('127.0.0.1');
     setLocalPort('18080');
@@ -178,6 +183,8 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
   const openEditDialog = (index: number) => {
     const target = mappings[index];
     if (!target) return;
+    setProtocol(target.protocol ?? 'tcp');
+    setSessionSlot(target.session_slot ? String(target.session_slot) : '');
     setEditingIndex(index);
     if (target.range) {
       setRuleMode('range');
@@ -208,6 +215,13 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
   };
 
   const handleDialogSubmit = () => {
+    const slot = Number(sessionSlot);
+    const maxSlot = config?.network?.session_limit || 16;
+    if (sessionSlot !== '' && (!Number.isInteger(slot) || slot < 1 || slot > maxSlot)) {
+      toast.error({ title: `会话编号须为 1 至 ${maxSlot} 的整数` });
+      return;
+    }
+    const transport = { protocol, session_slot: slot || undefined };
     if (ruleMode === 'range') {
       if (!compactRange.trim() || !compactRange.includes(':')) {
         toast.error({
@@ -217,6 +231,7 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
         return;
       }
       upsertMapping({
+        ...transport,
         local_host: localHost.trim() || '127.0.0.1',
         remote_host: remoteHost.trim() || '127.0.0.1',
         range: compactRange.trim(),
@@ -229,6 +244,7 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
         return;
       }
       upsertMapping({
+        ...transport,
         rule_id: ruleId.trim() || undefined,
         local_host: localHost.trim() || '127.0.0.1',
         local_port: /^\d+$/.test(localPortValue) ? Number(localPortValue) : localPortValue,
@@ -430,6 +446,7 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
                         </td>
                         <td>
                           <span className="mapping-address">{endpoints.remote}</span>
+                          <span className="mapping-note">{(mapping.protocol ?? 'tcp').toUpperCase()}{mapping.session_slot ? ` · 会话 ${mapping.session_slot}` : ''}</span>
                           {mapping.rule_id && (
                             <span className="mapping-note">id:{mapping.rule_id}</span>
                           )}
@@ -616,9 +633,26 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
         open={dialogOpen}
         onOpenChange={setDialogOpen}
         title={editingIndex !== null ? '编辑转发规则' : '新增转发规则'}
-        description="把远端 TCP 服务映射到本机指定地址与端口。"
+        description="把远端服务映射到本机指定地址与端口。"
       >
         <div className="space-y-4">
+          <fieldset className="field">
+            <legend className="field-label">传输协议</legend>
+            <div className="flex gap-4">
+              {(['tcp', 'udp'] as const).map((choice) => (
+                <label key={choice} className="inline-flex items-center gap-2">
+                  <input type="radio" name="mapping-protocol" value={choice} checked={protocol === choice}
+                    onChange={() => setProtocol(choice)} />
+                  {choice.toUpperCase()}
+                </label>
+              ))}
+            </div>
+          </fieldset>
+          <div className="field">
+            <label className="field-label" htmlFor="mapping-slot">指定会话编号</label>
+            <UUInput id="mapping-slot" name="session_slot" type="number" min={1} max={config?.network?.session_limit || 16}
+              value={sessionSlot} onChange={(event) => setSessionSlot(event.target.value)} placeholder="自动选择" />
+          </div>
           <UUSegmented
             value={ruleMode}
             onValueChange={setRuleMode}

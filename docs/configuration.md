@@ -80,6 +80,8 @@ resolved network defaults explicit in the saved file.
 | `half_close_timeout_seconds` | 60 | 1–86400 |
 | `keepalive_seconds` | 30 | 1–3600 |
 | `udp_buffer_bytes` | 4194304 | 1–67108864 |
+| `udp_idle_timeout_seconds` | 60 | 1–86400 |
+| `path_probe_interval_seconds` | 0 (off) | 1–3600 |
 | `sctp_receive_buffer_bytes` | 4194304 | 1–67108864 |
 | `sctp_min_cwnd_bytes` | 131072 | 1–16777216 |
 | `sctp_cwnd_ca_step_bytes` | 32768 | 1–16777216 |
@@ -116,7 +118,7 @@ servers. A control event with mismatched connection IDs is not used for the offe
 Logs report `controlled STUN source=be-controlled`, `room_info`, `config` or
 `fallback`, plus the server count. TURN entries, credentials and malformed URLs
 are excluded from this STUN list. Controller TURN discovery continues to use its
-upstream control reply. STUN discovery does not add UDP port forwarding.
+upstream control reply.
 
 If an earlier config save wrote the old STUN addresses explicitly, set
 `network.stun_servers` back to `null` to enable automatic discovery. Config saves
@@ -185,10 +187,75 @@ carries TCP bytes, with an empty binary message marking EOF in that direction.
 The other direction can continue until its own EOF. After a half-close,
 `half_close_timeout_seconds` counts idle time since the last forwarded data.
 
-Resource guards (response size limits, queue bounds and the maximum supported
-session count) remain bounded. TCP forwarding is still TCP-only. Minecraft LAN
-discovery retains the protocol's multicast address/port. These are not arbitrary
-installation-specific values to replace automatically.
+## Transport mappings
+
+`-mapping udp/5353:53` forwards UDP datagrams. The equivalent mapping in the
+configuration editor or API has `"protocol":"udp"`, `"local_port":5353` and
+`"remote_port":53`. TCP is the default. Each UDP source gets its own unordered
+DataChannel with zero retransmissions. Empty datagrams and message boundaries
+are preserved. The target and allowed ports are checked at the receiving end.
+Each listener supports 256 concurrent UDP sources and queues up to 64 datagrams
+or 256 KiB per source. `udp_ingress_dropped` counts packets discarded locally
+when admission or queueing fails. Associations expire after the configured idle
+timeout in both directions.
+
+Automatic mappings use the least busy session. On a tie, the sender estimates
+queueing delay from SCTP RTT, buffered bytes and congestion window. A session
+with pending data and a zero receive window yields to a usable path.
+`GET /api/tunnels` exposes each session's one-based `slot`, selected ICE packet
+counts, and the number of direct candidate pairs checked successfully or marked
+failed. The route reason identifies a server requirement, a local relay policy,
+or the ICE result. The counters describe observations on this endpoint.
+
+Set `network.path_probe_interval_seconds` to sample end-to-end delivery on a
+separate unordered channel with zero retransmissions. `session_stats[].probe`
+reports completed samples, two-second timeouts and the last successful RTT.
+The timeout fraction measures missed or late round trips in either direction,
+including local queues. One endpoint can enable sampling independently.
+
+### Single-stream bonding with Aggligator
+
+Use two ready uulink sessions and install Aggligator's `agg-tunnel` on both
+ends. On the client configure two listeners for the same Aggligator server,
+each pinned to a different pool slot. A mapping with an unavailable slot
+declines new connections until the slot is populated.
+
+```json
+{"mappings":[
+  {"local_port":15001,"remote_port":15000,"session_slot":1},
+  {"local_port":15002,"remote_port":15000,"session_slot":2}
+]}
+```
+
+On the serving side publish only the intended target port through Aggligator.
+Its listeners can bind to all interfaces. Use host firewall rules or an
+isolated network namespace to restrict access to both tools' listening ports.
+
+```sh
+agg-tunnel server --no-monitor --tcp 15000 --port 8080
+```
+
+On the client run the following command, then connect the application to
+`127.0.0.1:18080`. Aggligator handles packet distribution, acknowledgements
+and in-order delivery across the two uulink sessions.
+
+```sh
+agg-tunnel client --no-monitor -4 --tcp-link-filter none \
+  --tcp 127.0.0.1:15001 --tcp 127.0.0.1:15002 --port 8080:18080
+```
+
+### WireGuard TUN access
+
+Use an existing WireGuard interface at each endpoint. On the serving side
+configure WireGuard to listen on UDP 51820. On the controller add a uulink
+mapping `-mapping udp/51821:51820` and set the WireGuard peer's `Endpoint`
+to `127.0.0.1:51821`. Give the two interfaces distinct tunnel addresses and
+configure their public keys and `AllowedIPs` for the desired peer addresses.
+For an idle connection receiving traffic from the serving side, set
+`PersistentKeepalive = 25` on the controller, below the UDP mapping idle timeout.
+WireGuard owns the TUN interface and routes. uulink carries its UDP packets.
+
+## Protocol experiments
 
 Experimental commands require `go build -tags experiments ./cmd/uulink`.
 `-mixkcp` requires `-mixkcp-frame PATH`, where

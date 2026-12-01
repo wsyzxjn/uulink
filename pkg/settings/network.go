@@ -21,6 +21,8 @@ type Network struct {
 	HalfCloseTimeoutSeconds  int      `json:"half_close_timeout_seconds,omitempty"`
 	KeepAliveSeconds         int      `json:"keepalive_seconds,omitempty"`
 	UDPBufferBytes           int      `json:"udp_buffer_bytes,omitempty"`
+	UDPIdleTimeoutSeconds    int      `json:"udp_idle_timeout_seconds,omitempty"`
+	PathProbeIntervalSeconds int      `json:"path_probe_interval_seconds,omitempty"`
 	SCTPReceiveBufferBytes   int      `json:"sctp_receive_buffer_bytes,omitempty"`
 	SCTPMinCwndBytes         int      `json:"sctp_min_cwnd_bytes,omitempty"`
 	SCTPCwndCAStepBytes      int      `json:"sctp_cwnd_ca_step_bytes,omitempty"`
@@ -49,6 +51,8 @@ func (n Network) Resolve() (Network, error) {
 		{"half_close_timeout_seconds", &n.HalfCloseTimeoutSeconds, 60, 86400},
 		{"keepalive_seconds", &n.KeepAliveSeconds, 30, 3600},
 		{"udp_buffer_bytes", &n.UDPBufferBytes, 4 << 20, 64 << 20},
+		{"udp_idle_timeout_seconds", &n.UDPIdleTimeoutSeconds, 60, 86400},
+		{"path_probe_interval_seconds", &n.PathProbeIntervalSeconds, 0, 3600},
 		{"sctp_receive_buffer_bytes", &n.SCTPReceiveBufferBytes, 4 << 20, 64 << 20},
 		{"sctp_min_cwnd_bytes", &n.SCTPMinCwndBytes, 128 << 10, 16 << 20},
 		{"sctp_cwnd_ca_step_bytes", &n.SCTPCwndCAStepBytes, 32 << 10, 16 << 20},
