@@ -1,6 +1,6 @@
 # uulink
 
-uulink forwards TCP connections and UDP datagrams between devices running uulink over the NetEase UU Remote network.
+uulink forwards TCP connections and UDP datagrams over the NetEase UU Remote network between uulink peers, and supports same-account TCP port mapping with official UU Remote clients (`-official`).
 
 ## Use Cases
 
@@ -13,10 +13,12 @@ uulink forwards TCP connections and UDP datagrams between devices running uulink
 
 - Headless CLI: Single self-contained binary with `git`-style subcommands (`uulink serve`, `uulink connect`, `uulink share join`, ...), no desktop environment or graphical interface required.
 - P2P direct connection with NAT traversal: Automatically prioritizes direct peer-to-peer tunnels, falling back to official relay nodes when direct traversal is restricted.
-- Bidirectional multi-port forwarding: Forward ports in both directions over a single session (controller to server and server to controller).
+- Bidirectional TCP and UDP port forwarding: Forward TCP connections and UDP datagrams in both directions over a single session (controller to server and server to controller).
 - Batch mapping rules: Define multiple local-to-remote port mappings in a configuration file for instant batch activation.
+- Official client interoperability: Forward same-account TCP ports with official UU Remote clients over the FILE channel (`serve -official`, `connect -official`).
 - Headless account login: Prints an official login link to the terminal for you to open or scan on the UU Remote mobile client, then writes the resulting credentials into the configuration file. (No QR image is rendered; the link itself is printed.)
 - Share code mode: Connect using temporary remote-assistance share codes without requiring devices to belong to the same account.
+- Optional control API and web dashboard: Manage logins, tunnels, mappings, and live session telemetry via a Bearer-authenticated HTTP API and standalone multi-backend dashboard.
 - Cross-platform: Runs on macOS, Linux, and Windows.
 - Container-ready: Multi-architecture Docker images (`linux/amd64`, `linux/arm64`) published by CI for headless deployments.
 
@@ -24,7 +26,7 @@ uulink forwards TCP connections and UDP datagrams between devices running uulink
 
 ### 1. Download or Build the Binary
 
-Download pre-compiled binaries from the Releases page, or compile from source:
+Download pre-compiled binaries from the Releases page, or compile from source (Go 1.27+ per `go.mod`):
 
 ```bash
 # Build for the current platform
@@ -35,10 +37,13 @@ GOOS=windows GOARCH=amd64 go build -o uulink.exe ./cmd/uulink
 ```
 
 For the optional web dashboard, download `uulink-web.tar.gz` from the same
-release and serve the extracted `uulink-web/` directory with a static web
-server. Set `api.enabled` to `true` in your uulink configuration and run `uulink`.
-Connect the dashboard to the API (default `http://127.0.0.1:19800`) using the
-`api.token` from that configuration.
+release (or build `web/` from source with `npm ci && npm run build`) and serve
+the static directory with any web server. Set `api.enabled` to `true` in
+`config.json` and run `uulink` (or any tunnel command). Connect the dashboard to
+the API (default `http://127.0.0.1:19800`) using `api.token` from `config.json`
+— if `api.token` and `UULINK_API_TOKEN` are unset, uulink generates a Bearer
+token on first start, saves it to `config.json`, and prints it to stderr. See
+[Control API](docs/configuration.md#control-api).
 
 ### 2. Initialize Configuration
 
@@ -126,7 +131,7 @@ Similarly, to forward an SSH service:
 ./uulink connect -device <TARGET_DEVICE_ID> -local 2222 -remote-port 22
 ```
 
-You can also forward consecutive port ranges or use the compact `-mapping` syntax:
+You can also forward consecutive port ranges, UDP datagrams, or use the compact `-mapping` syntax:
 
 ```bash
 # Map a port range 1-to-1 (e.g. 6 ports: 9000->8000, 9001->8001, ..., 9005->8005):
@@ -134,7 +139,12 @@ You can also forward consecutive port ranges or use the compact `-mapping` synta
 
 # Or with compact mapping flag:
 ./uulink connect -device <TARGET_DEVICE_ID> -mapping 9000-9005:8000-8005
+
+# Forward UDP datagrams:
+./uulink connect -device <TARGET_DEVICE_ID> -mapping udp/5353:53
 ```
+
+To interoperate with an official UU Remote client on the same account for TCP port mapping, add `-official` (and `-rule-id` when targeting an existing official rule). See [Official port mapping](docs/configuration.md#official-port-mapping).
 
 ### Method 2: Batch Mapping via Configuration File
 
@@ -392,11 +402,15 @@ Field details:
 - `hostname`: Optional device name exposed to UU Remote. If omitted, the system hostname is used.
 - `mappings`: Array of port forwarding rules.
 - Mappings are optional. When no mappings are configured, the process accepts only peer-initiated inbound port mappings.
+- `protocol`: Transport protocol for a mapping rule: `"tcp"` (default) or `"udp"`.
 - `local_host`: Local IP address to bind to. Defaults to `127.0.0.1`. Set to `0.0.0.0` to allow other devices on the local network to connect.
 - `local_port`: Local port or port range to bind and listen on (e.g. `18080` or `"9000-9005"`).
 - `remote_host`: Destination host on the remote end. Typically `127.0.0.1`.
 - `remote_port`: Destination port or port range on the remote end (e.g. `8080` or `"8000-8005"`).
 - `range`: Optional compact port range mapping specifier (e.g. `"7000-7002:6000-6002"`).
+- `session_slot`: Optional 1-based pool slot that pins a mapping to a specific session (for setups such as single-stream bonding).
+- `rule_id`: Optional numeric rule ID (used, for example, with `-official` when connecting to a registered official mapping).
+- `api`: Optional HTTP control API settings (`enabled`, `listen` defaulting to `127.0.0.1:19800`, and `token`). Disabled by default; see [Control API](docs/configuration.md#control-api).
 - `allow_lan`: Allow incoming port mappings to target non-loopback LAN/WAN addresses. Defaults to `false` (loopback only). Loopback services are treated as trusted; if a proxy port is exposed, it can still reach other networks, so restrict `allowed_ports` to the service ports you intend to expose.
 - `allowed_ports`: Optional array of allowed target ports (e.g. `[22, 8080]`). When the field is omitted, all ports are allowed on permitted hosts. An empty array denies every target port.
 - `platform`: Optional upstream identity: `1` for Windows or `4` for macOS. Registration and guest requests follow this choice on every host. Omitted/`0` selects Windows on Windows and macOS elsewhere. Changing it can create a new device/share identity.
@@ -430,7 +444,7 @@ uulink <command> [flags]
 | `share info` | Query the control mode of a share | yes |
 | `version` | Print the version, commit, build date, and platform | - |
 
-`uulink help <command>` prints the flags of a command; `uulink <command> -help-debug` also lists the same-host debugging flags (`-room-file`, `-allow-self`, `-control-device-id`, `-control-id`, `-cap`). Flags may be written with one or two dashes.
+Running `uulink` with no subcommand starts the standalone control API daemon when `api.enabled` is `true` in `config.json` (or connects via the embedded URL in `DefaultConfigURL` builds). `uulink -version` / `-v` is an alias for `uulink version`. `uulink help <command>` prints the flags of a command; `uulink <command> -help-debug` also lists the same-host debugging flags (`-room-file`, `-allow-self`, `-control-device-id`, `-control-id`, `-cap`). Flags may be written with one or two dashes.
 
 Global flags, accepted before the command and by every command:
 
@@ -447,7 +461,7 @@ Mapping flags, shared by `serve`, `connect`, `share serve`, and `share join`:
 | `-local-host <ip>` | Local address to bind to | `127.0.0.1` |
 | `-remote-port <port/range>` | Target port or port range (e.g. `8080` or `9000-9010`) | - |
 | `-remote-host <ip>` | Target host on remote end | `127.0.0.1` |
-| `-mapping <spec>` | Forwarding rule or range (e.g. `8080:8080` or `9000-9010:8000-8010`) | - |
+| `-mapping <spec>` | Forwarding rule or range (e.g. `8080:8080`, `9000-9010:8000-8010`, or `udp/5353:53`) | - |
 | `-rule-id <id>` | Target registered rule ID on remote device | - |
 | `-allow-lan` | Allow incoming connections to target LAN/WAN addresses | off (loopback only) |
 | `-allowed-ports <ports>` | Whitelist allowed target ports (e.g. `22,8080,9000-9010`) | all (on loopback) |
@@ -470,6 +484,8 @@ Command-specific flags:
 | `login` | `-country-code <code>` | Country code for the mobile number | `+86` |
 | `login` | `-interactive` | Choose the login method at a prompt | - |
 | `login`, `refresh-login` | `-timeout <dur>` | Maximum time to wait for QR-code login confirmation | `5m0s` |
+| `serve` | `-official` | Accept the official UU Remote client's TCP port-mapping channels | off |
+| `connect` | `-official` | Use the official UU Remote client's TCP port-mapping channels with a same-account device | off |
 | `connect` | `-device <id>` | Device ID of a same-account device running `uulink serve` | - |
 | `connect` | `-config-url <url>` | URL or file path of a remote share configuration | build default |
 | `share serve` | `-custom` | Use a fixed custom verification code (generated when `-custom-code` is empty) | - |
@@ -480,6 +496,7 @@ Command-specific flags:
 | `share serve` | `-publish-secret <token>` | Bearer token sent with `-publish-url` requests | - |
 | `share join` | `-id <id>` | Connect ID (comma-separated IDs join one pooled session per share) | config `share_id` |
 | `share join` | `-code <code>` | Verification code, temporary or custom (comma-separated for pooled joins) | config `share_code` / `custom_code` |
+| `share join` | `-custom-code <code>` | Custom verification code; alias for `-code` | config `custom_code` |
 | `share join` | `-guest` | Join with an ephemeral guest identity (rejected by the API, see Known Issues) | - |
 | `share join` | `-confirm` | Join by server-side confirmation instead of a code | - |
 | `share join` | `-control-id <id>` | Controller control ID for `-confirm` | generated |

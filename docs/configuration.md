@@ -5,6 +5,30 @@ your local `config.json`; restarting uulink applies them to new connections.
 An [example](../config.advanced.example.json) shows the available groups. It does
 not contain login credentials and should be merged with your existing file.
 
+## Control API
+
+The optional `api` object enables an HTTP control API for managing logins,
+devices, tunnels, mappings, configuration, and live session telemetry from a
+standalone web dashboard (`uulink-web.tar.gz` or `web/`). It is disabled by
+default.
+
+| Field | Default | Purpose |
+| --- | --- | --- |
+| `api.enabled` | `false` | Start the HTTP control API alongside tunnel commands, or standalone when running `uulink` with no subcommand |
+| `api.listen` | `127.0.0.1:19800` | TCP address and port for the HTTP server |
+| `api.token` | generated | Bearer token required in `Authorization: Bearer <token>` on `/api/*` |
+
+Token precedence is `api.token`, then the `UULINK_API_TOKEN` environment
+variable. When both are empty, uulink generates a random token on startup,
+persists it to `api.token` in the active config file, and prints it to stderr
+(outside the in-memory log stream).
+
+When `api.enabled` is `true`, running `uulink` with no subcommand starts the
+control API as a standalone daemon so tunnels can be created and stopped from
+the dashboard. Starting a tunnel from the CLI (`serve`, `connect`,
+`share serve`, or `share join`) with `api.enabled: true` also exposes that
+tunnel alongside dynamically managed tunnels.
+
 ## Client compatibility
 
 | Setting | Purpose |
