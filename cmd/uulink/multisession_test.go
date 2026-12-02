@@ -7,7 +7,25 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/wsyzxjn/uulink/pkg/tunnel"
 )
+
+func TestOfficialModeUsesOneTCPSession(t *testing.T) {
+	automatic := sessionPolicy{auto: true, target: 4}
+	policy, err := automatic.forOfficialPeer([]tunnel.Rule{{Protocol: "tcp", SessionSlot: 1}})
+	if err != nil || policy.auto || policy.target != 1 {
+		t.Fatalf("single session: %+v, %v", policy, err)
+	}
+	for _, rule := range []tunnel.Rule{{Protocol: "udp"}, {SessionSlot: 2}} {
+		if _, err := automatic.forOfficialPeer([]tunnel.Rule{rule}); err == nil {
+			t.Fatalf("accepted unsupported official mapping: %+v", rule)
+		}
+	}
+	if _, err := (sessionPolicy{target: 3}).forOfficialPeer(nil); err == nil {
+		t.Fatal("accepted a fixed pool of three official sessions")
+	}
+}
 
 func TestShareSlotsStartAndRetryIndependently(t *testing.T) {
 	set := newSessionSet(context.Background())

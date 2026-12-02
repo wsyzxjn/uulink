@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -32,6 +33,7 @@ import (
 const defaultAPIListen = "127.0.0.1:19800"
 
 type managedTunnel struct {
+	Official     bool          `json:"official,omitempty"`
 	ID           string        `json:"id"`
 	Kind         string        `json:"kind"` // serve, connect, share_serve, share_join
 	Label        string        `json:"label"`
@@ -53,24 +55,15 @@ type managedTunnel struct {
 	LastError    string        `json:"last_error,omitempty"`
 	Restarts     int           `json:"restarts"`
 
-	PathMode       string             `json:"path_mode,omitempty"`
-	RTTMs          float64            `json:"rtt_ms,omitempty"`
-	SCTP           *peer.SCTPStats    `json:"sctp,omitempty"`
-	SessionStats   []sessionTelemetry `json:"session_stats,omitempty"`
-	ActiveSessions int                `json:"active_sessions"`
-	ActiveStreams  int                `json:"active_streams"`
-	TotalStreams   uint64             `json:"total_streams"`
-	UDPDropped     uint64             `json:"udp_ingress_dropped"`
-	BytesSent      uint64             `json:"bytes_sent"`
-	BytesReceived  uint64             `json:"bytes_received"`
-	TxBps          uint64             `json:"tx_bps"`
-	RxBps          uint64             `json:"rx_bps"`
-	LocalAddr      string             `json:"local_addr,omitempty"`
-	RemoteAddr     string             `json:"remote_addr,omitempty"`
+	tunnelTelemetrySnapshot
 
 	cancel    context.CancelFunc   `json:"-"`
 	telemetry *tunnelTelemetrySink `json:"-"`
 	request   startTunnelRequest   `json:"-"`
+}
+
+func (t *managedTunnel) active() bool {
+	return t.Status == "running" || t.Status == "starting" || t.Status == "reconnecting"
 }
 
 type qrLoginState struct {
@@ -89,8 +82,6 @@ type dashboardServer struct {
 	configPath string
 	token      string
 	startedAt  time.Time
-
-	cfgMu sync.Mutex
 
 	tunnelsMu     sync.RWMutex
 	tunnels       map[string]*managedTunnel
@@ -171,17 +162,14 @@ func startControlAPIIfEnabled(configPath string, cfg *auth.Config) (*dashboardSe
 		fmt.Fprintf(os.Stderr, "[uulink api] Bearer token (generated and saved to %s): %s\n", configPath, srv.token)
 	}
 
-	var closeOnce sync.Once
-	cleanup := func() {
-		closeOnce.Do(func() {
-			logging.Infof("control API shutting down...")
-			srv.stopAllTunnels()
-			srv.cancelQR()
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = httpSrv.Shutdown(shutdownCtx)
-		})
-	}
+	cleanup := sync.OnceFunc(func() {
+		logging.Infof("control API shutting down...")
+		srv.stopAllTunnels()
+		srv.cancelQR()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutdownCtx)
+	})
 	return srv, cleanup, nil
 }
 
@@ -220,11 +208,14 @@ func (s *dashboardServer) registerPrimaryTunnel(meta managedTunnel, sink *tunnel
 	s.tunnelsMu.Lock()
 	s.tunnels[primaryID] = &meta
 	s.tunnelsMu.Unlock()
+	return s.tunnelCallbacks(primaryID)
+}
 
+func (s *dashboardServer) tunnelCallbacks(id string) (onEvent func(string, error), onShareReady func(string, string)) {
 	onEvent = func(status string, runErr error) {
 		s.tunnelsMu.Lock()
 		defer s.tunnelsMu.Unlock()
-		if cur, ok := s.tunnels[primaryID]; ok {
+		if cur, ok := s.tunnels[id]; ok {
 			cur.Status = status
 			if runErr != nil {
 				cur.LastError = runErr.Error()
@@ -239,7 +230,7 @@ func (s *dashboardServer) registerPrimaryTunnel(meta managedTunnel, sink *tunnel
 	onShareReady = func(connectID, connectCode string) {
 		s.tunnelsMu.Lock()
 		defer s.tunnelsMu.Unlock()
-		if cur, ok := s.tunnels[primaryID]; ok {
+		if cur, ok := s.tunnels[id]; ok {
 			cur.ShareID = connectID
 			cur.ShareCode = connectCode
 		}
@@ -256,6 +247,9 @@ func runWithControlAPI(
 	meta managedTunnel,
 	run func(ctx context.Context, onEvent func(string, error), onShareReady func(string, string)) error,
 ) error {
+	if err := peer.ValidateTCPProtocol(cfg.Network.EnableQUIC, meta.Official); err != nil {
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {
@@ -269,34 +263,40 @@ func runWithControlAPI(
 	}
 	defer cleanup()
 
-	var onEvent func(string, error)
-	var onShareReady func(string, string)
-	runCtx := ctx
-	if srv != nil {
-		sink := &tunnelTelemetrySink{}
-		tunnelCtx, cancelTunnel := context.WithCancel(withTelemetrySink(ctx, sink))
-		defer cancelTunnel()
-		runCtx = tunnelCtx
-		onEvent, onShareReady = srv.registerPrimaryTunnel(meta, sink, cancelTunnel)
+	if srv == nil {
+		return run(ctx, nil, nil)
 	}
-	return run(runCtx, onEvent, onShareReady)
+	sink := &tunnelTelemetrySink{}
+	tunnelCtx, cancelTunnel := context.WithCancel(withTelemetrySink(ctx, sink))
+	defer cancelTunnel()
+	onEvent, onShareReady := srv.registerPrimaryTunnel(meta, sink, cancelTunnel)
+	return run(tunnelCtx, onEvent, onShareReady)
 }
 
 func (s *dashboardServer) registerRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("/api/status", s.handleStatus)
-	mux.HandleFunc("/api/account", s.handleAccount)
-	mux.HandleFunc("/api/auth/qr/start", s.handleQRStart)
-	mux.HandleFunc("/api/auth/qr/status", s.handleQRStatus)
-	mux.HandleFunc("/api/auth/qr/cancel", s.handleQRCancel)
-	mux.HandleFunc("/api/auth/sms/send", s.handleSMSSend)
-	mux.HandleFunc("/api/auth/sms/login", s.handleSMSLogin)
-	mux.HandleFunc("/api/auth/logout", s.handleLogout)
-	mux.HandleFunc("/api/devices", s.handleDevices)
+	handle := func(method, path string, handler http.HandlerFunc) {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != method {
+				writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+				return
+			}
+			handler(w, r)
+		})
+	}
+	handle(http.MethodGet, "/api/status", s.handleStatus)
+	handle(http.MethodGet, "/api/account", s.handleAccount)
+	handle(http.MethodPost, "/api/auth/qr/start", s.handleQRStart)
+	handle(http.MethodGet, "/api/auth/qr/status", s.handleQRStatus)
+	handle(http.MethodPost, "/api/auth/qr/cancel", s.handleQRCancel)
+	handle(http.MethodPost, "/api/auth/sms/send", s.handleSMSSend)
+	handle(http.MethodPost, "/api/auth/sms/login", s.handleSMSLogin)
+	handle(http.MethodPost, "/api/auth/logout", s.handleLogout)
+	handle(http.MethodGet, "/api/devices", s.handleDevices)
 	mux.HandleFunc("/api/config", s.handleConfig)
 	mux.HandleFunc("/api/tunnels", s.handleTunnels)
 	mux.HandleFunc("/api/tunnels/", s.handleTunnelByID)
-	mux.HandleFunc("/api/share/info", s.handleShareInfo)
-	mux.HandleFunc("/api/logs", s.handleLogs)
+	handle(http.MethodPost, "/api/share/info", s.handleShareInfo)
+	handle(http.MethodGet, "/api/logs", s.handleLogs)
 	mux.HandleFunc("/api/logs/stream", s.handleLogsStream)
 	mux.HandleFunc("/", s.handleRoot)
 }
@@ -346,8 +346,8 @@ func (s *dashboardServer) loadConfigLocked() (*auth.Config, error) {
 }
 
 func (s *dashboardServer) readConfig() (*auth.Config, error) {
-	s.cfgMu.Lock()
-	defer s.cfgMu.Unlock()
+	configFileMu.Lock()
+	defer configFileMu.Unlock()
 	return s.loadConfigLocked()
 }
 
@@ -374,10 +374,6 @@ func decodeBody(r *http.Request, dst any) error {
 }
 
 func (s *dashboardServer) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
 	cfg, err := s.readConfig()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -387,21 +383,12 @@ func (s *dashboardServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	activeCount := 0
 	s.tunnelsMu.RLock()
 	for _, t := range s.tunnels {
-		if t.Status == "running" || t.Status == "starting" || t.Status == "reconnecting" {
+		if t.active() {
 			activeCount++
 		}
 	}
 	totalTunnels := len(s.tunnels)
 	s.tunnelsMu.RUnlock()
-
-	sessionMode := cfg.SessionMode
-	if sessionMode == "" {
-		sessionMode = "auto"
-	}
-	sessions := cfg.Sessions
-	if sessions == 0 {
-		sessions = 4
-	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"api_version":    1,
@@ -423,8 +410,8 @@ func (s *dashboardServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"unbound_device": cfg.UnboundDeviceID,
 		"share_id":       cfg.ShareID,
 		"custom_code":    cfg.CustomCode,
-		"session_mode":   sessionMode,
-		"sessions":       sessions,
+		"session_mode":   firstNonEmpty(cfg.SessionMode, "auto"),
+		"sessions":       cmp.Or(cfg.Sessions, defaultAutoSessions),
 		"allow_lan":      cfg.AllowLAN,
 		"allowed_ports":  cfg.AllowedPorts,
 		"mappings_count": len(cfg.Mappings),
@@ -434,49 +421,32 @@ func (s *dashboardServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *dashboardServer) handleAccount(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
 	cfg, err := s.readConfig()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	hostname, _ := cfg.EffectiveHostname()
-	if cfg.JWT == "" {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"logged_in": false,
-			"valid":     false,
-			"device_id": cfg.DeviceID,
-			"client_id": cfg.ClientID,
-			"hostname":  hostname,
-		})
-		return
-	}
-	client := api.NewClient(cfg)
-	state, err := client.GetLoginStateContext(r.Context())
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"logged_in": true,
-			"valid":     false,
-			"user_id":   cfg.UserID,
-			"device_id": cfg.DeviceID,
-			"client_id": cfg.ClientID,
-			"hostname":  hostname,
-			"error":     err.Error(),
-		})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"logged_in": state.Valid,
-		"valid":     state.Valid,
-		"user_id":   firstNonEmpty(state.UserID, cfg.UserID),
-		"nickname":  state.Nickname,
+	account := map[string]any{
+		"logged_in": cfg.JWT != "",
+		"valid":     false,
 		"device_id": cfg.DeviceID,
 		"client_id": cfg.ClientID,
 		"hostname":  hostname,
-	})
+	}
+	if cfg.JWT != "" {
+		state, err := api.NewClient(cfg).GetLoginStateContext(r.Context())
+		if err != nil {
+			account["user_id"] = cfg.UserID
+			account["error"] = err.Error()
+		} else {
+			account["logged_in"] = state.Valid
+			account["valid"] = state.Valid
+			account["user_id"] = firstNonEmpty(state.UserID, cfg.UserID)
+			account["nickname"] = state.Nickname
+		}
+	}
+	writeJSON(w, http.StatusOK, account)
 }
 
 func (s *dashboardServer) cancelQR() {
@@ -493,28 +463,24 @@ func (s *dashboardServer) cancelQR() {
 }
 
 func (s *dashboardServer) handleQRStart(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
 	s.cancelQR()
 
-	s.cfgMu.Lock()
+	configFileMu.Lock()
 	cfg, err := s.loadConfigLocked()
 	if err != nil {
-		s.cfgMu.Unlock()
+		configFileMu.Unlock()
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	loginDeviceName, err := cfg.EffectiveHostname()
 	if err != nil {
-		s.cfgMu.Unlock()
+		configFileMu.Unlock()
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	client := api.NewClient(cfg)
 	guest, err := ensureBootstrapGuest(client, cfg, s.configPath, loginDeviceName)
-	s.cfgMu.Unlock()
+	configFileMu.Unlock()
 	if err != nil {
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("初始化访客会话失败: %v", err))
 		return
@@ -591,11 +557,11 @@ func (s *dashboardServer) handleQRStart(w http.ResponseWriter, r *http.Request) 
 					s.qrMu.Unlock()
 					return
 				}
-				s.cfgMu.Lock()
+				configFileMu.Lock()
 				latestCfg, loadErr := s.loadConfigLocked()
 				if loadErr == nil {
 					refreshed, persistErr := persistLogin(api.NewClient(latestCfg), latestCfg, s.configPath, loginRes.Token)
-					s.cfgMu.Unlock()
+					configFileMu.Unlock()
 					if persistErr != nil {
 						s.qrMu.Lock()
 						s.qr.Active = false
@@ -616,7 +582,7 @@ func (s *dashboardServer) handleQRStart(w http.ResponseWriter, r *http.Request) 
 					s.qrMu.Unlock()
 					return
 				}
-				s.cfgMu.Unlock()
+				configFileMu.Unlock()
 				return
 			}
 
@@ -635,10 +601,6 @@ func (s *dashboardServer) handleQRStart(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *dashboardServer) handleQRStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
 	s.qrMu.Lock()
 	snapshot := s.qr
 	s.qrMu.Unlock()
@@ -646,19 +608,11 @@ func (s *dashboardServer) handleQRStatus(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *dashboardServer) handleQRCancel(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
 	s.cancelQR()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *dashboardServer) handleSMSSend(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
 	var req struct {
 		CountryCode string `json:"country_code"`
 		Mobile      string `json:"mobile"`
@@ -688,10 +642,6 @@ func (s *dashboardServer) handleSMSSend(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *dashboardServer) handleSMSLogin(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
 	var req struct {
 		CountryCode string `json:"country_code"`
 		Mobile      string `json:"mobile"`
@@ -708,8 +658,8 @@ func (s *dashboardServer) handleSMSLogin(w http.ResponseWriter, r *http.Request)
 	if req.CountryCode == "" {
 		req.CountryCode = "+86"
 	}
-	s.cfgMu.Lock()
-	defer s.cfgMu.Unlock()
+	configFileMu.Lock()
+	defer configFileMu.Unlock()
 	cfg, err := s.loadConfigLocked()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -735,12 +685,8 @@ func (s *dashboardServer) handleSMSLogin(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *dashboardServer) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	s.cfgMu.Lock()
-	defer s.cfgMu.Unlock()
+	configFileMu.Lock()
+	defer configFileMu.Unlock()
 	cfg, err := s.loadConfigLocked()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -758,10 +704,6 @@ func (s *dashboardServer) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *dashboardServer) handleDevices(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
 	cfg, err := s.readConfig()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -821,6 +763,27 @@ type configPayload struct {
 	HasJWT          bool   `json:"has_jwt"`
 }
 
+func dashboardConfig(cfg *auth.Config) configPayload {
+	return configPayload{
+		Hostname:        cfg.Hostname,
+		Platform:        cfg.Platform,
+		AllowLAN:        cfg.AllowLAN,
+		AllowedPorts:    cfg.AllowedPorts,
+		SessionMode:     cfg.SessionMode,
+		Sessions:        cfg.Sessions,
+		CustomCode:      cfg.CustomCode,
+		ShareID:         cfg.ShareID,
+		ShareCode:       cfg.ShareCode,
+		Mappings:        cfg.Mappings,
+		Network:         cfg.Network,
+		ClientID:        cfg.ClientID,
+		DeviceID:        cfg.DeviceID,
+		UserID:          cfg.UserID,
+		UnboundDeviceID: cfg.UnboundDeviceID,
+		HasJWT:          cfg.JWT != "",
+	}
+}
+
 func (s *dashboardServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -829,49 +792,31 @@ func (s *dashboardServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		mappings := cfg.Mappings
-		if mappings == nil {
-			mappings = []auth.PortMapping{}
+		response := dashboardConfig(cfg)
+		if response.Mappings == nil {
+			response.Mappings = []auth.PortMapping{}
 		}
-		sessionMode := cfg.SessionMode
-		if sessionMode == "" {
-			sessionMode = "auto"
-		}
-		sessions := cfg.Sessions
-		if sessions == 0 {
-			sessions = 4
-		}
-		writeJSON(w, http.StatusOK, configPayload{
-			Hostname:        cfg.Hostname,
-			Platform:        cfg.Platform,
-			AllowLAN:        cfg.AllowLAN,
-			AllowedPorts:    cfg.AllowedPorts,
-			SessionMode:     sessionMode,
-			Sessions:        sessions,
-			CustomCode:      cfg.CustomCode,
-			ShareID:         cfg.ShareID,
-			ShareCode:       cfg.ShareCode,
-			Mappings:        mappings,
-			Network:         cfg.Network,
-			LogLevel:        strings.ToLower(logging.CurrentLevel().String()),
-			ClientID:        cfg.ClientID,
-			DeviceID:        cfg.DeviceID,
-			UserID:          cfg.UserID,
-			UnboundDeviceID: cfg.UnboundDeviceID,
-			HasJWT:          cfg.JWT != "",
-		})
+		response.SessionMode = firstNonEmpty(response.SessionMode, "auto")
+		response.Sessions = cmp.Or(response.Sessions, defaultAutoSessions)
+		response.LogLevel = strings.ToLower(logging.CurrentLevel().String())
+		writeJSON(w, http.StatusOK, response)
 
 	case http.MethodPut:
-		var req configPayload
-		if err := decodeBody(r, &req); err != nil {
+		var body json.RawMessage
+		if err := decodeBody(r, &body); err != nil {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON: %v", err))
 			return
 		}
-		s.cfgMu.Lock()
-		defer s.cfgMu.Unlock()
+		configFileMu.Lock()
+		defer configFileMu.Unlock()
 		cfg, err := s.loadConfigLocked()
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		req := dashboardConfig(cfg)
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid configuration: %v", err))
 			return
 		}
 		if req.CustomCode != "" {
@@ -889,13 +834,13 @@ func (s *dashboardServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid mappings: %v", err))
 			return
 		}
+		level := logging.CurrentLevel()
 		if req.LogLevel != "" {
-			lvl, err := logging.ParseLevel(req.LogLevel)
+			level, err = logging.ParseLevel(req.LogLevel)
 			if err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
 			}
-			logging.SetLevel(lvl)
 		}
 
 		cfg.Hostname = strings.TrimSpace(req.Hostname)
@@ -908,9 +853,7 @@ func (s *dashboardServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		cfg.ShareID = strings.TrimSpace(req.ShareID)
 		cfg.ShareCode = strings.TrimSpace(req.ShareCode)
 		cfg.Mappings = req.Mappings
-		if req.Network.SessionLimit > 0 || req.Network.APITimeoutSeconds > 0 || req.Network.KeepAliveSeconds > 0 {
-			cfg.Network = req.Network
-		}
+		cfg.Network = req.Network
 
 		if err := cfg.Validate(); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -919,6 +862,9 @@ func (s *dashboardServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		if err := auth.SaveConfigFile(s.configPath, cfg); err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
+		}
+		if req.LogLevel != "" {
+			logging.SetLevel(level)
 		}
 		logging.Infof("[dashboard] configuration saved to %s", s.configPath)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -929,6 +875,7 @@ func (s *dashboardServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 type startTunnelRequest struct {
+	Official      bool               `json:"official"`
 	Kind          string             `json:"kind"` // serve, connect, share_serve, share_join
 	Label         string             `json:"label"`
 	DeviceID      string             `json:"device_id"`
@@ -959,22 +906,8 @@ func (s *dashboardServer) handleTunnels(w http.ResponseWriter, r *http.Request) 
 		list := make([]*managedTunnel, 0, len(s.tunnels))
 		for _, t := range s.tunnels {
 			cp := *t
-			if t.telemetry != nil && (t.Status == "running" || t.Status == "starting" || t.Status == "reconnecting") {
-				snap := t.telemetry.snapshot()
-				cp.PathMode = snap.PathMode
-				cp.RTTMs = snap.RTTMs
-				cp.SCTP = snap.SCTP
-				cp.SessionStats = snap.SessionStats
-				cp.ActiveSessions = snap.ActiveSessions
-				cp.ActiveStreams = snap.ActiveStreams
-				cp.TotalStreams = snap.TotalStreams
-				cp.UDPDropped = snap.UDPDropped
-				cp.BytesSent = snap.BytesSent
-				cp.BytesReceived = snap.BytesReceived
-				cp.TxBps = snap.TxBps
-				cp.RxBps = snap.RxBps
-				cp.LocalAddr = snap.LocalAddr
-				cp.RemoteAddr = snap.RemoteAddr
+			if t.telemetry != nil && t.active() {
+				cp.tunnelTelemetrySnapshot = t.telemetry.snapshot()
 			}
 			list = append(list, &cp)
 		}
@@ -985,7 +918,7 @@ func (s *dashboardServer) handleTunnels(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, map[string]any{"tunnels": list})
 
 	case http.MethodPost:
-		var req startTunnelRequest
+		req := startTunnelRequest{UseConfigMap: true}
 		if err := decodeBody(r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON: %v", err))
 			return
@@ -1064,26 +997,33 @@ func (s *dashboardServer) startTunnel(req startTunnelRequest) (*managedTunnel, e
 	if err != nil {
 		return nil, err
 	}
-	// Work on a shallow copy so concurrent sessions do not race on cfg mutations.
-	cfgCopy := *cfg
-
-	var mappings []auth.PortMapping
-	if len(req.Mappings) > 0 {
-		mappings = req.Mappings
-	} else if req.UseConfigMap || len(cfgCopy.Mappings) > 0 {
-		mappings = cfgCopy.Mappings
+	if err := peer.ValidateTCPProtocol(cfg.Network.EnableQUIC, req.Official); err != nil {
+		return nil, err
+	}
+	mappings := req.Mappings
+	if mappings == nil && req.UseConfigMap {
+		mappings = cfg.Mappings
 	}
 	rules, err := tunnel.BuildRules(mappings, tunnel.CLIMapping{})
 	if err != nil {
 		return nil, fmt.Errorf("invalid mappings: %w", err)
 	}
-	policy, err := buildSecurityPolicy(&cfgCopy, req.AllowLAN, req.AllowedPorts)
+	policy, err := buildSecurityPolicy(cfg, req.AllowLAN, req.AllowedPorts)
 	if err != nil {
 		return nil, err
 	}
-	sessPol, err := resolveSessionPolicy(req.Sessions, cfgCopy.SessionMode, cfgCopy.Sessions, cfgCopy.Network.SessionLimit)
+	sessPol, err := resolveSessionPolicy(req.Sessions, cfg.SessionMode, cfg.Sessions, cfg.Network.SessionLimit)
 	if err != nil {
 		return nil, err
+	}
+	if req.Official {
+		if (req.Kind != "serve" && req.Kind != "connect") || req.ConfigURL != "" {
+			return nil, fmt.Errorf("official port mapping requires a same-account device tunnel")
+		}
+		sessPol, err = sessPol.forOfficialPeer(rules)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	transportStr := firstNonEmpty(req.Transport, "auto")
@@ -1098,10 +1038,9 @@ func (s *dashboardServer) startTunnel(req startTunnelRequest) (*managedTunnel, e
 
 	seq := s.nextTunnelSeq.Add(1)
 	id := fmt.Sprintf("tun-%d", seq)
-	sink := &tunnelTelemetrySink{}
-	ctx, cancel := context.WithCancel(withTelemetrySink(context.Background(), sink))
 
 	mt := &managedTunnel{
+		Official:     req.Official,
 		ID:           id,
 		Kind:         req.Kind,
 		Label:        req.Label,
@@ -1120,48 +1059,30 @@ func (s *dashboardServer) startTunnel(req startTunnelRequest) (*managedTunnel, e
 		LanMotd:      req.LanMotd,
 		PublishURL:   strings.TrimSpace(req.PublishURL),
 		StartedAt:    time.Now().Format(time.RFC3339),
-		cancel:       cancel,
-		telemetry:    sink,
 		request:      req,
 	}
 
-	updateState := func(status string, runErr error) {
-		s.tunnelsMu.Lock()
-		defer s.tunnelsMu.Unlock()
-		if cur, ok := s.tunnels[id]; ok {
-			cur.Status = status
-			if runErr != nil {
-				cur.LastError = runErr.Error()
-				if status == "reconnecting" {
-					cur.Restarts++
-				}
-			} else if status == "running" {
-				cur.LastError = ""
-			}
-		}
-	}
-
-	var runFn func() error
-	client := api.NewClient(&cfgCopy)
+	updateState, shareReady := s.tunnelCallbacks(id)
+	var run func(context.Context) error
+	client := api.NewClient(cfg)
 
 	switch req.Kind {
 	case "serve":
-		if cfgCopy.JWT == "" {
-			cancel()
+		if cfg.JWT == "" {
 			return nil, fmt.Errorf("请先登录 UU 远程账号再启动同账号被控端 (serve)")
 		}
 		if mt.Label == "" {
-			hostname, _ := cfgCopy.EffectiveHostname()
+			hostname, _ := cfg.EffectiveHostname()
 			mt.Label = fmt.Sprintf("被控服务 · %s", hostname)
 		}
-		runFn = func() error {
+		run = func(ctx context.Context) error {
 			return recoverTunnelContext(ctx, updateState, func(runCtx context.Context, ready func()) error {
-				return doServe(runCtx, client, &cfgCopy, rules, s.configPath, "", policy, sessPol.target, ready)
+				return doServe(runCtx, client, cfg, rules, s.configPath, "", policy, sessPol.target, req.Official, ready)
 			})
 		}
 
-	case "connect":
-		if mt.ConfigURL != "" {
+	case "connect", "share_join":
+		if req.Kind == "connect" && mt.ConfigURL != "" {
 			if mt.Label == "" {
 				mt.Label = fmt.Sprintf("远程配置 · %s", mt.ConfigURL)
 			}
@@ -1172,50 +1093,63 @@ func (s *dashboardServer) startTunnel(req startTunnelRequest) (*managedTunnel, e
 				p2pTimeout:     p2pTimeout,
 				targetSessions: sessPol.target,
 			}
-			runFn = func() error {
+			run = func(ctx context.Context) error {
 				return runWithRelayFallbackContext(ctx, transportMode, p2pTimeout, updateState, func(runCtx context.Context, mode peer.TransportMode, ready func()) error {
 					remoteOpts.transportMode = mode
 					remoteOpts.onReady = ready
-					return runRemoteConfigController(runCtx, client, &cfgCopy, policy, remoteOpts)
+					return runRemoteConfigController(runCtx, client, cfg, policy, remoteOpts)
 				})
 			}
+			break
+		}
+
+		controller := controllerOptions{
+			transportMode:  transportMode,
+			targetSessions: sessPol.target,
+			rules:          rules,
+			lanDiscovery:   req.LanDiscovery,
+			lanMotd:        req.LanMotd,
+			configPath:     s.configPath,
+			p2pTimeout:     p2pTimeout,
+		}
+		if req.Kind == "share_join" {
+			if cfg.JWT == "" {
+				return nil, fmt.Errorf("控制端加入远程协助需要先登录 UU 远程账号")
+			}
+			mt.ShareID = firstNonEmpty(mt.ShareID, cfg.ShareID)
+			mt.ShareCode = firstNonEmpty(mt.ShareCode, mt.CustomCode, cfg.CustomCode, cfg.ShareCode)
+			if mt.ShareID == "" || mt.ShareCode == "" {
+				return nil, fmt.Errorf("请输入协助连接 ID 和验证码")
+			}
+			if mt.Label == "" {
+				mt.Label = fmt.Sprintf("远程协助连接 · %s", mt.ShareID)
+			}
+			controller.shareJoin = true
+			controller.shareID = mt.ShareID
+			controller.shareCode = mt.ShareCode
 		} else {
-			if cfgCopy.JWT == "" {
-				cancel()
+			if cfg.JWT == "" {
 				return nil, fmt.Errorf("请先登录 UU 远程账号再连接同账号设备")
 			}
 			if mt.DeviceID == "" {
-				cancel()
 				return nil, fmt.Errorf("请选择目标设备 ID")
 			}
 			if mt.Label == "" {
 				mt.Label = fmt.Sprintf("设备隧道 · %s", mt.DeviceID)
 			}
-			ctrlOpts := controllerOptions{
-				deviceID:       mt.DeviceID,
-				targetSessions: sessPol.target,
-				rules:          rules,
-				lanDiscovery:   req.LanDiscovery,
-				lanMotd:        req.LanMotd,
-				configPath:     s.configPath,
-				p2pTimeout:     p2pTimeout,
-			}
-			runFn = func() error {
-				return runWithRelayFallbackContext(ctx, transportMode, p2pTimeout, updateState, func(runCtx context.Context, mode peer.TransportMode, ready func()) error {
-					ctrlOpts.transportMode = mode
-					ctrlOpts.onReady = ready
-					return runController(runCtx, client, &cfgCopy, policy, ctrlOpts)
-				})
-			}
+			controller.official = req.Official
+			controller.deviceID = mt.DeviceID
+		}
+		run = func(ctx context.Context) error {
+			return runControllerWithFallback(ctx, client, cfg, policy, controller, updateState)
 		}
 
 	case "share_serve":
 		authMode, err := api.ParseShareAuthMode(mt.AuthMode)
 		if err != nil {
-			cancel()
 			return nil, err
 		}
-		customCode := firstNonEmpty(mt.CustomCode, "")
+		customCode := mt.CustomCode
 		useCustom := req.Custom || customCode != ""
 		if useCustom && authMode == api.ShareAuthTemporary {
 			authMode = api.ShareAuthCustom
@@ -1223,14 +1157,12 @@ func (s *dashboardServer) startTunnel(req startTunnelRequest) (*managedTunnel, e
 		}
 		if customCode != "" {
 			if err := api.ValidateCustomShareCode(customCode); err != nil {
-				cancel()
 				return nil, fmt.Errorf("自定义验证码无效: %w", err)
 			}
 		}
 		if useCustom && customCode == "" {
 			customCode, err = api.GenerateCustomShareCode()
 			if err != nil {
-				cancel()
 				return nil, err
 			}
 		}
@@ -1248,64 +1180,24 @@ func (s *dashboardServer) startTunnel(req startTunnelRequest) (*managedTunnel, e
 			ConfigPath:    s.configPath,
 			PublishURL:    mt.PublishURL,
 			PublishSecret: req.PublishSecret,
-			OnShareReady: func(connectID, connectCode string) {
-				s.tunnelsMu.Lock()
-				if cur, ok := s.tunnels[id]; ok {
-					cur.ShareID = connectID
-					cur.ShareCode = connectCode
-				}
-				s.tunnelsMu.Unlock()
-			},
+			OnShareReady:  shareReady,
 		}
-		runFn = func() error {
+		run = func(ctx context.Context) error {
 			return recoverTunnelContext(ctx, updateState, func(runCtx context.Context, ready func()) error {
 				if req.UseAccount {
-					return doGuestServe(runCtx, client, &cfgCopy, rules, "", shareOpts, policy, sessPol.target, ready)
+					return doGuestServe(runCtx, client, cfg, rules, "", shareOpts, policy, sessPol.target, ready)
 				}
-				return doUnboundGuestServe(runCtx, client, &cfgCopy, rules, "", shareOpts, policy, sessPol.target, ready)
-			})
-		}
-
-	case "share_join":
-		if cfgCopy.JWT == "" {
-			cancel()
-			return nil, fmt.Errorf("控制端加入远程协助需要先登录 UU 远程账号")
-		}
-		shareID := firstNonEmpty(mt.ShareID, cfgCopy.ShareID)
-		shareCode := firstNonEmpty(mt.ShareCode, mt.CustomCode, cfgCopy.CustomCode, cfgCopy.ShareCode)
-		if shareID == "" || shareCode == "" {
-			cancel()
-			return nil, fmt.Errorf("请输入协助连接 ID 和验证码")
-		}
-		mt.ShareID = shareID
-		mt.ShareCode = shareCode
-		if mt.Label == "" {
-			mt.Label = fmt.Sprintf("远程协助连接 · %s", shareID)
-		}
-		ctrlOpts := controllerOptions{
-			shareJoin:      true,
-			shareID:        shareID,
-			shareCode:      shareCode,
-			targetSessions: sessPol.target,
-			rules:          rules,
-			lanDiscovery:   req.LanDiscovery,
-			lanMotd:        req.LanMotd,
-			configPath:     s.configPath,
-			p2pTimeout:     p2pTimeout,
-		}
-		runFn = func() error {
-			return runWithRelayFallbackContext(ctx, transportMode, p2pTimeout, updateState, func(runCtx context.Context, mode peer.TransportMode, ready func()) error {
-				ctrlOpts.transportMode = mode
-				ctrlOpts.onReady = ready
-				return runController(runCtx, client, &cfgCopy, policy, ctrlOpts)
+				return doUnboundGuestServe(runCtx, client, cfg, rules, "", shareOpts, policy, sessPol.target, ready)
 			})
 		}
 
 	default:
-		cancel()
 		return nil, fmt.Errorf("unsupported tunnel kind %q", req.Kind)
 	}
 
+	mt.telemetry = &tunnelTelemetrySink{}
+	ctx, cancel := context.WithCancel(withTelemetrySink(context.Background(), mt.telemetry))
+	mt.cancel = cancel
 	s.tunnelsMu.Lock()
 	s.tunnels[id] = mt
 	snapshot := *mt
@@ -1314,7 +1206,7 @@ func (s *dashboardServer) startTunnel(req startTunnelRequest) (*managedTunnel, e
 	logging.Infof("[dashboard] starting tunnel %s (%s: %s)", id, mt.Kind, mt.Label)
 
 	go func() {
-		err := runFn()
+		err := run(ctx)
 		if err != nil {
 			logging.Errorf("[dashboard] tunnel %s exited with error: %v", id, err)
 			updateState("error", err)
@@ -1361,10 +1253,6 @@ func (s *dashboardServer) restartTunnel(id string) (*managedTunnel, error) {
 }
 
 func (s *dashboardServer) handleShareInfo(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
 	var req struct {
 		ID string `json:"id"`
 	}
@@ -1390,10 +1278,6 @@ func (s *dashboardServer) handleShareInfo(w http.ResponseWriter, r *http.Request
 }
 
 func (s *dashboardServer) handleLogs(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"entries": logging.Recent(300),
 		"level":   strings.ToLower(logging.CurrentLevel().String()),

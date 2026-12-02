@@ -39,6 +39,18 @@ type sessionPolicy struct {
 	auto   bool
 }
 
+func (s sessionPolicy) forOfficialPeer(rules []tunnel.Rule) (sessionPolicy, error) {
+	if !s.auto && s.target > 1 {
+		return sessionPolicy{}, usageErrorf("official port mapping requires a single session")
+	}
+	for _, rule := range rules {
+		if rule.Protocol == "udp" || rule.SessionSlot > 1 {
+			return sessionPolicy{}, usageErrorf("official port mapping accepts TCP mappings on session 1")
+		}
+	}
+	return sessionPolicy{mode: "manual", target: 1}, nil
+}
+
 // resolveSessionPolicy keeps the historical manual behavior while making the
 // default adaptive. An explicit -sessions value always wins. Otherwise
 // session_mode selects auto/manual; a legacy config with only sessions=N uses
@@ -149,8 +161,6 @@ type multiSessionControllerOptions struct {
 	transportMode peer.TransportMode
 	onReady       func()
 	useGuest      bool
-	shareIDs      string
-	shareCodes    string
 	// p2pTimeout bounds each session's direct connection attempt in auto
 	// mode; zero disables the relay fallback.
 	p2pTimeout time.Duration

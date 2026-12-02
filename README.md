@@ -34,14 +34,21 @@ go build -o uulink ./cmd/uulink/
 GOOS=windows GOARCH=amd64 go build -o uulink.exe ./cmd/uulink
 ```
 
+For the optional web dashboard, download `uulink-web.tar.gz` from the same
+release and serve the extracted `uulink-web/` directory with a static web
+server. Set `api.enabled` to `true` in your uulink configuration and run `uulink`.
+Connect the dashboard to the API (default `http://127.0.0.1:19800`) using the
+`api.token` from that configuration.
+
 ### 2. Initialize Configuration
 
 `uulink` creates `config.json` with a fresh client identity on its first run, so
 no manual setup is needed to get started.
 
-[config.example.json](config.example.json) documents every supported field and is
-useful as a reference when you want to pre-declare mappings or a security policy.
-Copy it only for those fields — its `jwt`, `client_id`, `device_id`, and `user_id`
+[config.example.json](config.example.json) shows how to pre-declare port mappings
+and a security policy. The [configuration reference](docs/configuration.md) also
+covers optional network settings.
+Copy only the fields you need from the example. Its `jwt`, `client_id`, `device_id`, and `user_id`
 entries are placeholders, and leaving them in place makes account commands fail
 with `code 1001: 无效的请求参数` until the login step below overwrites them.
 
@@ -478,7 +485,9 @@ Command-specific flags:
 | `share join` | `-control-id <id>` | Controller control ID for `-confirm` | generated |
 | `share info` | `-id <id>` | Connect ID to query | - |
 
-Protocol experiments are excluded from normal builds. See the [developer notes](docs/configuration.md#developer-notes-protocol-constants-and-experiments) for their requirements and limitations.
+TCP forwarding uses SCTP by default on both direct connections and TURN relays.
+Testing QUIC requires the experimental build and an explicit opt-in on both uulink peers.
+See [QUIC setup](docs/configuration.md#experimental-quic-for-tcp-forwarding) and the [other protocol experiments](docs/configuration.md#developer-notes-protocol-constants-and-experiments).
 
 `-transport relay` is a controller-only hard requirement: the controller accepts only TURN relay candidates and fails if no TURN server or relay connection is available. The serving commands have no `-transport` flag; a server-side relay requirement is represented by the signaling response, not by a local server flag.
 
@@ -530,10 +539,10 @@ as relay-only (`server_requires_relay=true`), which is common for share and gues
 rooms. In that case every stream goes through a TURN relay even when both peers
 are directly reachable, and latency is dominated by the relay path.
 
-Both endpoints must use a version of uulink with native TCP data channels.
-Each forwarded connection opens a `tcp` channel on an existing WebRTC session.
-The receiving peer checks the target, connects to it, and then starts passing
-bytes. A separate `control` channel handles pool expansion.
+The default data plane uses a `tcp` DataChannel per forwarded TCP connection
+and a separate `control` channel for pool expansion. For same-account TCP port
+mapping with a UU Remote peer, `connect -official` and `serve -official`
+select the FILE channel protocol. See [official port mapping](docs/configuration.md#official-port-mapping).
 
 **Q: Can other devices on my local network access the forwarded port?**
 

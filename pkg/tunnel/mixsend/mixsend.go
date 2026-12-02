@@ -1,11 +1,4 @@
-// Package mixsend implements the mix-kcp UDP send path: writing PM frames to
-// the ICE-selected peer address over a local UDP socket.
-//
-// The official client sends PM frames via the SAME UDP socket/path that ICE
-// selected for the WebRTC connection (captured 2026-08-30: sendto(fd=85) with
-// DTLS media traffic interleaved on the same socket). The session header
-// (17 bytes) and command byte are plaintext; the payload region carries the
-// kcp-go-style crypto layout (8B nonce + 4B CRC + body — see findings 9.13).
+// Package mixsend replays a supplied, already encoded UDP datagram.
 package mixsend
 
 import (

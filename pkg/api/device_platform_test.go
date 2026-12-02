@@ -176,3 +176,25 @@ func TestGuestRequestsRetainRegisteredPlatform(t *testing.T) {
 		}
 	}
 }
+
+func TestGuestReusesStoredUnboundDevice(t *testing.T) {
+	cfg := &auth.Config{
+		ClientID: "primary-client", Platform: auth.MacPlatform,
+		UnboundClientID: "guest-client", UnboundDeviceID: "guest-device", UnboundPlatform: auth.MacPlatform,
+	}
+	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"guest-user"}`))
+	client := NewClientWithOptions(cfg, ClientOptions{HTTPClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Header.Get("X-Param-device-id") != cfg.UnboundDeviceID || req.Header.Get("X-Param-client-id") != cfg.UnboundClientID {
+			t.Fatal("guest request used the primary identity")
+		}
+		body := `{"code":0,"data":{"guest_id":"guest","token":"test.` + payload + `.test"}}`
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}})
+	session, err := client.CreateGuestContext(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.DeviceID != cfg.UnboundDeviceID || session.ClientID != cfg.UnboundClientID || cfg.ClientID != "primary-client" || cfg.DeviceID != "" {
+		t.Fatal("guest session did not retain its own registered identity")
+	}
+}

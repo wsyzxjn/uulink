@@ -28,6 +28,10 @@ func (p *Peer) attachPeerConnection(pc *webrtc.PeerConnection) {
 }
 
 func (p *Peer) acceptDataChannel(dc *webrtc.DataChannel) {
+	if p.official != nil {
+		p.official.attach(p, dc, false)
+		return
+	}
 	switch dc.Label() {
 	case "control":
 		p.attachControl(dc)
@@ -54,14 +58,18 @@ func (p *Peer) acceptDataChannel(dc *webrtc.DataChannel) {
 				}
 				return
 			}
-			select {
-			case <-p.tcpHandlerReady:
-				p.tcpHandler(ch)
-			case <-p.statsDone:
-			}
+			p.acceptTCP(ch)
 		})
 	default:
 		_ = dc.Close()
+	}
+}
+
+func (p *Peer) acceptTCP(ch datachannel.ReadWriteCloserDeadliner) {
+	select {
+	case <-p.tcpHandlerReady:
+		p.tcpHandler(ch)
+	case <-p.statsDone:
 	}
 }
 
@@ -78,9 +86,54 @@ func (p *Peer) attachControl(dc *webrtc.DataChannel) {
 			return
 		}
 		p.control = ch
+		pc, cert := p.pc, p.quicCert
+		p.mu.Unlock()
+
+		var transport quicTCP
+		if cert != nil {
+			remote := pc.RemoteDescription()
+			if supportsQUIC(remote) {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Duration(p.network.TransportTimeoutSeconds)*time.Second)
+				transport, err = connectQUIC(ctx, dc.Transport().Transport(), cert, remote.Type == webrtc.SDPTypeAnswer, p.network.KeepAliveSeconds)
+				cancel()
+				if err != nil {
+					logging.Errorf("[peer] negotiated QUIC handshake failed: %v", err)
+					_ = p.Close()
+					return
+				}
+			}
+		}
+
+		p.mu.Lock()
+		select {
+		case <-p.statsDone:
+			p.mu.Unlock()
+			if transport != nil {
+				transport.close()
+			}
+			return
+		default:
+		}
+		p.quic = transport
 		start, selected, secured, opened := p.transportStarted, p.iceSelected, p.dtlsConnected, time.Now()
 		close(p.controlReady)
 		p.mu.Unlock()
+		if transport != nil {
+			logging.Infof("[peer] tcp_protocol=quic")
+			go func() {
+				if err := transport.serveTCP(p.acceptTCP); err != nil {
+					select {
+					case <-p.statsDone:
+						return
+					default:
+						logging.Warnf("[peer] QUIC connection ended: %v", err)
+						_ = p.Close()
+					}
+				}
+			}()
+		} else {
+			logging.Infof("[peer] tcp_protocol=sctp")
+		}
 		if p.network.PathProbeIntervalSeconds > 0 {
 			go p.probePath()
 		}
@@ -136,6 +189,9 @@ func (p *Peer) OnUDP(fn func(string, datachannel.ReadWriteCloserDeadliner)) {
 }
 
 func (p *Peer) SendControl(data []byte) error {
+	if p.official != nil {
+		return errors.New("native control messages are unavailable on official port-mapping channels")
+	}
 	select {
 	case <-p.controlReady:
 		_, err := p.control.Write(data)
@@ -145,8 +201,19 @@ func (p *Peer) SendControl(data []byte) error {
 	}
 }
 
-// OpenTCP opens one reliable, ordered SCTP stream pair on the existing peer.
 func (p *Peer) OpenTCP(ctx context.Context) (datachannel.ReadWriteCloserDeadliner, error) {
+	if p.network.EnableQUIC && p.official == nil {
+		select {
+		case <-p.controlReady:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-p.statsDone:
+			return nil, net.ErrClosed
+		}
+		if p.quic != nil {
+			return p.quic.openTCP(ctx)
+		}
+	}
 	return p.openChannel(ctx, "tcp", nil)
 }
 

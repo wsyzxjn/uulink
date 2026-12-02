@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -15,9 +15,9 @@ import {
   Terminal,
   Trash2,
   X,
-} from 'lucide-react';
-import type { ConfigPayload, PortMapping } from '@/types/uulink';
-import { copyToClipboard } from '@/lib/format';
+} from "lucide-react";
+import type { ConfigPayload, PortMapping } from "@/types/uulink";
+import { copyToClipboard } from "@/lib/format";
 import {
   UUButton,
   UUDialog,
@@ -25,7 +25,7 @@ import {
   UUSegmented,
   UUSwitch,
   toast,
-} from '@/components/ui/Primitives';
+} from "@/components/ui/Primitives";
 
 interface MappingsViewProps {
   config: ConfigPayload | null;
@@ -40,69 +40,73 @@ const PRESETS: {
   mapping: PortMapping;
 }[] = [
   {
-    name: 'Windows RDP',
-    desc: '13389 → 3389',
+    name: "Windows RDP",
+    desc: "13389 → 3389",
     icon: <Monitor className="w-4 h-4 text-[var(--uu-accent-text)]" />,
     mapping: {
-      local_host: '127.0.0.1',
+      local_host: "127.0.0.1",
       local_port: 13389,
-      remote_host: '127.0.0.1',
+      remote_host: "127.0.0.1",
       remote_port: 3389,
     },
   },
   {
-    name: 'SSH 终端',
-    desc: '2222 → 22',
+    name: "SSH 终端",
+    desc: "2222 → 22",
     icon: <Terminal className="w-4 h-4 text-[var(--uu-signal-text)]" />,
     mapping: {
-      local_host: '127.0.0.1',
+      local_host: "127.0.0.1",
       local_port: 2222,
-      remote_host: '127.0.0.1',
+      remote_host: "127.0.0.1",
       remote_port: 22,
     },
   },
   {
-    name: 'Minecraft',
-    desc: '0.0.0.0:25565 → 25565',
+    name: "Minecraft",
+    desc: "0.0.0.0:25565 → 25565",
     icon: <Gamepad2 className="w-4 h-4 text-[var(--uu-warning-text)]" />,
     mapping: {
-      local_host: '0.0.0.0',
+      local_host: "0.0.0.0",
       local_port: 25565,
-      remote_host: '127.0.0.1',
+      remote_host: "127.0.0.1",
       remote_port: 25565,
     },
   },
   {
-    name: 'Web / NAS',
-    desc: '18080 → 8080',
+    name: "Web / NAS",
+    desc: "18080 → 8080",
     icon: <Globe className="w-4 h-4 text-[var(--uu-accent-text)]" />,
     mapping: {
-      local_host: '127.0.0.1',
+      local_host: "127.0.0.1",
       local_port: 18080,
-      remote_host: '127.0.0.1',
+      remote_host: "127.0.0.1",
       remote_port: 8080,
     },
   },
   {
-    name: '端口段',
-    desc: '9000-9005 → 8000-8005',
+    name: "端口段",
+    desc: "9000-9005 → 8000-8005",
     icon: <Layers className="w-4 h-4 text-[var(--uu-text-secondary)]" />,
     mapping: {
-      local_host: '127.0.0.1',
-      local_port: '9000-9005',
-      remote_host: '127.0.0.1',
-      remote_port: '8000-8005',
+      local_host: "127.0.0.1",
+      local_port: "9000-9005",
+      remote_host: "127.0.0.1",
+      remote_port: "8000-8005",
     },
   },
 ];
 
-function mappingEndpoints(mapping: PortMapping): { local: string; remote: string; localKey: string } {
-  const localHost = mapping.local_host || '127.0.0.1';
-  const remoteHost = mapping.remote_host || '127.0.0.1';
-  const protocol = mapping.protocol ?? 'tcp';
+function mappingEndpoints(mapping: PortMapping): {
+  local: string;
+  remote: string;
+  localKey: string;
+} {
+  const localHost = mapping.local_host || "127.0.0.1";
+  const remoteHost = mapping.remote_host || "127.0.0.1";
+  const protocol = mapping.protocol ?? "tcp";
 
   if (mapping.range) {
-    const [localRange, remoteRange] = mapping.range.split(':');
+    const [localRange, remoteRange] = mapping.range.split(":");
     return {
       local: `${localHost}:${localRange || mapping.range}`,
       remote: remoteRange ? `${remoteHost}:${remoteRange}` : remoteHost,
@@ -111,9 +115,9 @@ function mappingEndpoints(mapping: PortMapping): { local: string; remote: string
   }
 
   return {
-    local: `${localHost}:${String(mapping.local_port ?? '')}`,
-    remote: `${remoteHost}:${String(mapping.remote_port ?? '')}`,
-    localKey: `${protocol}/${localHost}:${mapping.local_port ?? ''}`,
+    local: `${localHost}:${String(mapping.local_port ?? "")}`,
+    remote: `${remoteHost}:${String(mapping.remote_port ?? "")}`,
+    localKey: `${protocol}/${localHost}:${mapping.local_port ?? ""}`,
   };
 }
 
@@ -121,21 +125,21 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
   const [mappings, setMappings] = useState<PortMapping[]>([]);
   const [allowLan, setAllowLan] = useState(false);
   const [allowedPorts, setAllowedPorts] = useState<number[] | null>(null);
-  const [portInput, setPortInput] = useState('');
+  const [portInput, setPortInput] = useState("");
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
-  const [ruleMode, setRuleMode] = useState<'single' | 'range'>('single');
-  const [localHost, setLocalHost] = useState('127.0.0.1');
-  const [localPort, setLocalPort] = useState('18080');
-  const [remoteHost, setRemoteHost] = useState('127.0.0.1');
-  const [remotePort, setRemotePort] = useState('8080');
-  const [compactRange, setCompactRange] = useState('9000-9005:8000-8005');
-  const [ruleId, setRuleId] = useState('');
-  const [protocol, setProtocol] = useState<'tcp' | 'udp'>('tcp');
-  const [sessionSlot, setSessionSlot] = useState('');
+  const [ruleMode, setRuleMode] = useState<"single" | "range">("single");
+  const [localHost, setLocalHost] = useState("127.0.0.1");
+  const [localPort, setLocalPort] = useState("18080");
+  const [remoteHost, setRemoteHost] = useState("127.0.0.1");
+  const [remotePort, setRemotePort] = useState("8080");
+  const [compactRange, setCompactRange] = useState("9000-9005:8000-8005");
+  const [ruleId, setRuleId] = useState("");
+  const [protocol, setProtocol] = useState<"tcp" | "udp">("tcp");
+  const [sessionSlot, setSessionSlot] = useState("");
 
   const resetFromConfig = (source: ConfigPayload | null) => {
     if (!source) return;
@@ -168,35 +172,35 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
 
   const openCreateDialog = () => {
     setEditingIndex(null);
-    setProtocol('tcp');
-    setSessionSlot('');
-    setRuleMode('single');
-    setLocalHost('127.0.0.1');
-    setLocalPort('18080');
-    setRemoteHost('127.0.0.1');
-    setRemotePort('8080');
-    setCompactRange('9000-9005:8000-8005');
-    setRuleId('');
+    setProtocol("tcp");
+    setSessionSlot("");
+    setRuleMode("single");
+    setLocalHost("127.0.0.1");
+    setLocalPort("18080");
+    setRemoteHost("127.0.0.1");
+    setRemotePort("8080");
+    setCompactRange("9000-9005:8000-8005");
+    setRuleId("");
     setDialogOpen(true);
   };
 
   const openEditDialog = (index: number) => {
     const target = mappings[index];
     if (!target) return;
-    setProtocol(target.protocol ?? 'tcp');
-    setSessionSlot(target.session_slot ? String(target.session_slot) : '');
+    setProtocol(target.protocol ?? "tcp");
+    setSessionSlot(target.session_slot ? String(target.session_slot) : "");
     setEditingIndex(index);
     if (target.range) {
-      setRuleMode('range');
+      setRuleMode("range");
       setCompactRange(target.range);
     } else {
-      setRuleMode('single');
-      setLocalPort(String(target.local_port ?? ''));
-      setRemotePort(String(target.remote_port ?? ''));
-      setRuleId(target.rule_id || '');
+      setRuleMode("single");
+      setLocalPort(String(target.local_port ?? ""));
+      setRemotePort(String(target.remote_port ?? ""));
+      setRuleId(target.rule_id || "");
     }
-    setLocalHost(target.local_host || '127.0.0.1');
-    setRemoteHost(target.remote_host || '127.0.0.1');
+    setLocalHost(target.local_host || "127.0.0.1");
+    setRemoteHost(target.remote_host || "127.0.0.1");
     setDialogOpen(true);
   };
 
@@ -217,50 +221,50 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
   const handleDialogSubmit = () => {
     const slot = Number(sessionSlot);
     const maxSlot = config?.network?.session_limit || 16;
-    if (sessionSlot !== '' && (!Number.isInteger(slot) || slot < 1 || slot > maxSlot)) {
+    if (sessionSlot !== "" && (!Number.isInteger(slot) || slot < 1 || slot > maxSlot)) {
       toast.error({ title: `会话编号须为 1 至 ${maxSlot} 的整数` });
       return;
     }
     const transport = { protocol, session_slot: slot || undefined };
-    if (ruleMode === 'range') {
-      if (!compactRange.trim() || !compactRange.includes(':')) {
+    if (ruleMode === "range") {
+      if (!compactRange.trim() || !compactRange.includes(":")) {
         toast.error({
-          title: '范围格式不正确',
-          description: '请使用如 9000-9005:8000-8005 的格式。',
+          title: "范围格式不正确",
+          description: "请使用如 9000-9005:8000-8005 的格式。",
         });
         return;
       }
       upsertMapping({
         ...transport,
-        local_host: localHost.trim() || '127.0.0.1',
-        remote_host: remoteHost.trim() || '127.0.0.1',
+        local_host: localHost.trim() || "127.0.0.1",
+        remote_host: remoteHost.trim() || "127.0.0.1",
         range: compactRange.trim(),
       });
     } else {
       const localPortValue = localPort.trim();
       const remotePortValue = remotePort.trim();
       if (!localPortValue || !remotePortValue) {
-        toast.error({ title: '请填写本地端口与远端端口' });
+        toast.error({ title: "请填写本地端口与远端端口" });
         return;
       }
       upsertMapping({
         ...transport,
         rule_id: ruleId.trim() || undefined,
-        local_host: localHost.trim() || '127.0.0.1',
+        local_host: localHost.trim() || "127.0.0.1",
         local_port: /^\d+$/.test(localPortValue) ? Number(localPortValue) : localPortValue,
-        remote_host: remoteHost.trim() || '127.0.0.1',
+        remote_host: remoteHost.trim() || "127.0.0.1",
         remote_port: /^\d+$/.test(remotePortValue) ? Number(remotePortValue) : remotePortValue,
       });
     }
     setDialogOpen(false);
     setEditingIndex(null);
-    setRuleId('');
+    setRuleId("");
   };
 
   const handleAddAllowedPort = () => {
     const port = Number(portInput.trim());
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      toast.error({ title: '端口号必须在 1 至 65535 之间' });
+      toast.error({ title: "端口号必须在 1 至 65535 之间" });
       return;
     }
     setAllowedPorts((previous) => {
@@ -271,7 +275,7 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
       }
       return next;
     });
-    setPortInput('');
+    setPortInput("");
     setDirty(true);
   };
 
@@ -306,13 +310,13 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
             新增规则
           </UUButton>
           <UUButton
-            variant={dirty ? 'primary' : 'secondary'}
+            variant={dirty ? "primary" : "secondary"}
             disabled={!dirty}
             loading={saving}
             onClick={() => void handleSave()}
           >
             <Save className="w-4 h-4" />
-            {dirty ? '保存更改' : '已同步'}
+            {dirty ? "保存更改" : "已同步"}
           </UUButton>
         </div>
       </header>
@@ -328,9 +332,7 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
           <div className="preset-grid">
             {PRESETS.map((preset) => {
               const presetKey = mappingEndpoints(preset.mapping).localKey;
-              const alreadyAdded = mappings.some(
-                (m) => mappingEndpoints(m).localKey === presetKey,
-              );
+              const alreadyAdded = mappings.some((m) => mappingEndpoints(m).localKey === presetKey);
               return (
                 <button
                   key={preset.name}
@@ -341,7 +343,7 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
                     setDirty(true);
                     toast.info({
                       title: `已添加 ${preset.name}`,
-                      description: '点击“保存更改”写入 config.json。',
+                      description: "点击“保存更改”写入 config.json。",
                     });
                   }}
                 >
@@ -380,7 +382,7 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
                 </span>
               )}
               <span className="section-note">
-                {mappings.length} 条{dirty ? ' · 未保存' : ''}
+                {mappings.length} 条{dirty ? " · 未保存" : ""}
               </span>
             </div>
           </div>
@@ -421,7 +423,7 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
                               void copyToClipboard(endpoints.local).then((ok) => {
                                 if (ok) {
                                   toast.success({
-                                    title: '已复制本地地址',
+                                    title: "已复制本地地址",
                                     description: endpoints.local,
                                   });
                                 }
@@ -432,7 +434,7 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
                             <span>{endpoints.local}</span>
                             <Copy className="w-3 h-3 opacity-60" />
                           </button>
-                          {mapping.local_host === '0.0.0.0' && (
+                          {mapping.local_host === "0.0.0.0" && (
                             <span className="mapping-note">局域网可见</span>
                           )}
                           {hasConflict && (
@@ -446,15 +448,18 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
                         </td>
                         <td>
                           <span className="mapping-address">{endpoints.remote}</span>
-                          <span className="mapping-note">{(mapping.protocol ?? 'tcp').toUpperCase()}{mapping.session_slot ? ` · 会话 ${mapping.session_slot}` : ''}</span>
+                          <span className="mapping-note">
+                            {(mapping.protocol ?? "tcp").toUpperCase()}
+                            {mapping.session_slot ? ` · 会话 ${mapping.session_slot}` : ""}
+                          </span>
                           {mapping.rule_id && (
                             <span className="mapping-note">id:{mapping.rule_id}</span>
                           )}
                         </td>
                         <td>
-                          {mapping.range || String(mapping.local_port || '').includes('-')
-                            ? '端口段'
-                            : '单端口'}
+                          {mapping.range || String(mapping.local_port || "").includes("-")
+                            ? "端口段"
+                            : "单端口"}
                         </td>
                         <td>
                           <div className="row-actions">
@@ -498,9 +503,9 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
               </p>
             </div>
             <span
-              className={`uu-status-tag ${allowLan ? 'uu-status-tag--warning' : 'uu-status-tag--success'}`}
+              className={`uu-status-tag ${allowLan ? "uu-status-tag--warning" : "uu-status-tag--success"}`}
             >
-              {allowLan ? '允许局域网目标' : '仅本机回环'}
+              {allowLan ? "允许局域网目标" : "仅本机回环"}
             </span>
           </div>
 
@@ -508,7 +513,8 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
             <div className="uu-callout mt-4">
               <AlertTriangle className="w-4 h-4" />
               <div>
-                已开启 <strong>allow_lan</strong> 且未设置端口白名单，对端将能通过本机访问内网任意端口。建议在下方添加允许访问的目标端口白名单。
+                已开启 <strong>allow_lan</strong>{" "}
+                且未设置端口白名单，对端将能通过本机访问内网任意端口。建议在下方添加允许访问的目标端口白名单。
               </div>
             </div>
           )}
@@ -539,9 +545,9 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
               </div>
               <p className="switch-desc">
                 {allowedPorts === null
-                  ? '未设置白名单，允许访问被许可主机上的所有端口。'
+                  ? "未设置白名单，允许访问被许可主机上的所有端口。"
                   : allowedPorts.length === 0
-                    ? '白名单为空，拒绝所有入站目标端口。'
+                    ? "白名单为空，拒绝所有入站目标端口。"
                     : `仅允许访问以下 ${allowedPorts.length} 个目标端口。`}
               </p>
 
@@ -577,7 +583,7 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
                     value={portInput}
                     onChange={(event) => setPortInput(event.target.value)}
                     onKeyDown={(event) => {
-                      if (event.key === 'Enter') {
+                      if (event.key === "Enter") {
                         event.preventDefault();
                         handleAddAllowedPort();
                       }
@@ -621,7 +627,12 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
               <RotateCcw className="w-3.5 h-3.5" />
               放弃
             </UUButton>
-            <UUButton variant="primary" size="sm" loading={saving} onClick={() => void handleSave()}>
+            <UUButton
+              variant="primary"
+              size="sm"
+              loading={saving}
+              onClick={() => void handleSave()}
+            >
               <Save className="w-3.5 h-3.5" />
               保存更改
             </UUButton>
@@ -632,33 +643,48 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
       <UUDialog
         open={dialogOpen}
         onOpenChange={setDialogOpen}
-        title={editingIndex !== null ? '编辑转发规则' : '新增转发规则'}
+        title={editingIndex !== null ? "编辑转发规则" : "新增转发规则"}
         description="把远端服务映射到本机指定地址与端口。"
       >
         <div className="space-y-4">
           <fieldset className="field">
             <legend className="field-label">传输协议</legend>
             <div className="flex gap-4">
-              {(['tcp', 'udp'] as const).map((choice) => (
+              {(["tcp", "udp"] as const).map((choice) => (
                 <label key={choice} className="inline-flex items-center gap-2">
-                  <input type="radio" name="mapping-protocol" value={choice} checked={protocol === choice}
-                    onChange={() => setProtocol(choice)} />
+                  <input
+                    type="radio"
+                    name="mapping-protocol"
+                    value={choice}
+                    checked={protocol === choice}
+                    onChange={() => setProtocol(choice)}
+                  />
                   {choice.toUpperCase()}
                 </label>
               ))}
             </div>
           </fieldset>
           <div className="field">
-            <label className="field-label" htmlFor="mapping-slot">指定会话编号</label>
-            <UUInput id="mapping-slot" name="session_slot" type="number" min={1} max={config?.network?.session_limit || 16}
-              value={sessionSlot} onChange={(event) => setSessionSlot(event.target.value)} placeholder="自动选择" />
+            <label className="field-label" htmlFor="mapping-slot">
+              指定会话编号
+            </label>
+            <UUInput
+              id="mapping-slot"
+              name="session_slot"
+              type="number"
+              min={1}
+              max={config?.network?.session_limit || 16}
+              value={sessionSlot}
+              onChange={(event) => setSessionSlot(event.target.value)}
+              placeholder="自动选择"
+            />
           </div>
           <UUSegmented
             value={ruleMode}
             onValueChange={setRuleMode}
             options={[
-              { value: 'single', label: '单端口或端口段' },
-              { value: 'range', label: '紧凑范围语法' },
+              { value: "single", label: "单端口或端口段" },
+              { value: "range", label: "紧凑范围语法" },
             ]}
           />
 
@@ -689,7 +715,7 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
             </div>
           </div>
 
-          {ruleMode === 'single' ? (
+          {ruleMode === "single" ? (
             <>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="field">
@@ -750,7 +776,7 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
               取消
             </UUButton>
             <UUButton variant="primary" onClick={handleDialogSubmit}>
-              {editingIndex !== null ? '更新规则' : '添加规则'}
+              {editingIndex !== null ? "更新规则" : "添加规则"}
             </UUButton>
           </div>
         </div>

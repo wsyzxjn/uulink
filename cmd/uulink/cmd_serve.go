@@ -11,6 +11,7 @@ import (
 // creates a room, and answers controllers that run `uulink connect -device`.
 
 type serveOptions struct {
+	official bool
 	mapping  mappingFlags
 	policy   policyFlags
 	sessions sessionFlags
@@ -27,6 +28,7 @@ listeners on this side that reach services on the controller; without them the
 process only accepts the controller's inbound mappings, subject to the security
 policy flags.`,
 		bind: func(fs *flag.FlagSet) {
+			fs.BoolVar(&opts.official, "official", false, "accept the UU Remote client's TCP port-mapping channels")
 			opts.mapping.bind(fs)
 			opts.policy.bind(fs)
 			opts.sessions.bind(fs)
@@ -49,9 +51,16 @@ policy flags.`,
 			if err != nil {
 				return err
 			}
+			if opts.official {
+				sessions, err = sessions.forOfficialPeer(rules)
+				if err != nil {
+					return err
+				}
+			}
 			client := api.NewClient(cfg)
 			hostname, _ := cfg.EffectiveHostname()
 			meta := managedTunnel{
+				Official:  opts.official,
 				Kind:      "serve",
 				Label:     "被控服务 · " + hostname,
 				DeviceID:  cfg.DeviceID,
@@ -62,7 +71,7 @@ policy flags.`,
 			}
 			return runWithControlAPI(g, cfg, meta, func(ctx context.Context, onEvent func(string, error), _ func(string, string)) error {
 				return recoverTunnelContext(ctx, onEvent, func(runCtx context.Context, ready func()) error {
-					return doServe(runCtx, client, cfg, rules, g.configPath, opts.roomFile, policy, sessions.target, ready)
+					return doServe(runCtx, client, cfg, rules, g.configPath, opts.roomFile, policy, sessions.target, opts.official, ready)
 				})
 			})
 		},

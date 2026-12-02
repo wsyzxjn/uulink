@@ -13,6 +13,8 @@ import (
 
 func bindExperimentFlags(*flag.FlagSet) {}
 
+func addFrameInspector(*command) {}
+
 func startMixKCPProbe(*peer.Peer) {}
 
 func validateExperimentFlags() error { return nil }

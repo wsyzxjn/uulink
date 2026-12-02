@@ -14,7 +14,7 @@ import {
   Square,
   Terminal,
   Trash2,
-} from 'lucide-react';
+} from "lucide-react";
 import type {
   AccountInfo,
   BackendNode,
@@ -24,10 +24,8 @@ import type {
   ManagedTunnel,
   NavTab,
   StartTunnelRequest,
-} from '@/types/uulink';
-import {
-  displayBackendHost,
-} from '@/lib/backends';
+} from "@/types/uulink";
+import { displayBackendHost } from "@/lib/backends";
 import {
   copyToClipboard,
   formatBytes,
@@ -37,14 +35,15 @@ import {
   formatRelativeTime,
   formatTimeClock,
   formatUptime,
+  isActiveTunnel,
   isLikelyHttpPort,
   localEndpointUrl,
   pathModeMeta,
   platformName,
   tunnelKindLabel,
   tunnelStatusMeta,
-} from '@/lib/format';
-import { UUButton, toast } from '@/components/ui/Primitives';
+} from "@/lib/format";
+import { UUButton, toast } from "@/components/ui/Primitives";
 
 interface OverviewViewProps {
   status: DashboardStatus | null;
@@ -79,16 +78,13 @@ export function OverviewView({
   onRestartTunnel,
   onInspectLogs,
 }: OverviewViewProps) {
-  const onlineDevices = devices.filter((device) => device.status?.toUpperCase() === 'CONNECTED').length;
-  const activeTunnels = tunnels.filter(
-    (tunnel) =>
-      tunnel.status === 'running' ||
-      tunnel.status === 'starting' ||
-      tunnel.status === 'reconnecting',
-  );
-  const activeServeTunnel = activeTunnels.find((tunnel) => tunnel.kind === 'serve');
-  const directCount = activeTunnels.filter((tunnel) => tunnel.path_mode === 'direct').length;
-  const relayCount = activeTunnels.filter((tunnel) => tunnel.path_mode === 'relay').length;
+  const onlineDevices = devices.filter(
+    (device) => device.status?.toUpperCase() === "CONNECTED",
+  ).length;
+  const activeTunnels = tunnels.filter(isActiveTunnel);
+  const activeServeTunnel = activeTunnels.find((tunnel) => tunnel.kind === "serve");
+  const directCount = activeTunnels.filter((tunnel) => tunnel.path_mode === "direct").length;
+  const relayCount = activeTunnels.filter((tunnel) => tunnel.path_mode === "relay").length;
   const totalForwardedPorts = activeTunnels.reduce(
     (sum, tunnel) => sum + (tunnel.rules?.length || 0),
     0,
@@ -121,14 +117,14 @@ export function OverviewView({
     }
     if (!account?.logged_in) {
       toast.info({
-        title: '需要先登录 UU 远程账号',
-        description: '登录后才能启动同账号被控服务。',
+        title: "需要先登录 UU 远程账号",
+        description: "登录后才能启动同账号被控服务。",
       });
       onOpenLogin();
       return;
     }
     await onStartTunnel({
-      kind: 'serve',
+      kind: "serve",
       use_config_mappings: true,
     });
   };
@@ -144,10 +140,10 @@ export function OverviewView({
         <div className="node-hero-top">
           <div className="node-hero-main">
             <div className="node-hero-title-row">
-              <h1 className="node-hero-title">{status?.hostname || '本机节点'}</h1>
+              <h1 className="node-hero-title">{status?.hostname || "本机节点"}</h1>
               <span className="node-hero-status">
-                <span className={`state-dot ${status ? 'is-live' : 'is-warning'}`} />
-                {status ? '节点在线' : '等待状态'}
+                <span className={`state-dot ${status ? "is-live" : "is-warning"}`} />
+                {status ? "节点在线" : "等待状态"}
               </span>
             </div>
 
@@ -170,26 +166,24 @@ export function OverviewView({
                 <button
                   type="button"
                   className="node-copy-inline"
-                  onClick={() => void handleCopy('设备 ID', status?.device_id)}
+                  onClick={() => void handleCopy("设备 ID", status?.device_id)}
                   title="点击复制设备 ID"
                 >
-                  <span>{status?.device_id || '未注册'}</span>
+                  <span>{status?.device_id || "未注册"}</span>
                   {status?.device_id && <Copy />}
                 </button>
               </span>
               <span className="node-meta-item">
                 <span className="node-meta-label">账号</span>
                 <span>
-                  {account?.valid
-                    ? account.nickname || account.user_id || '已登录'
-                    : '未登录'}
+                  {account?.valid ? account.nickname || account.user_id || "已登录" : "未登录"}
                 </span>
               </span>
               <span className="node-meta-item">
                 <span className="node-meta-label">平台</span>
                 <span>
                   {platformName(status?.platform)}
-                  {status?.goos ? ` ${status.goos}/${status.goarch}` : ''}
+                  {status?.goos ? ` ${status.goos}/${status.goarch}` : ""}
                 </span>
               </span>
               <span className="node-meta-item">
@@ -198,7 +192,7 @@ export function OverviewView({
               </span>
               <span className="node-meta-item">
                 <span className="node-meta-label">入站</span>
-                <span>{status?.allow_lan ? '允许局域网目标' : '仅本机回环'}</span>
+                <span>{status?.allow_lan ? "允许局域网目标" : "仅本机回环"}</span>
               </span>
             </div>
           </div>
@@ -209,7 +203,7 @@ export function OverviewView({
               连接远程设备
             </UUButton>
             <UUButton
-              variant={activeServeTunnel ? 'outline' : 'secondary'}
+              variant={activeServeTunnel ? "outline" : "secondary"}
               size="lg"
               onClick={() => void handleQuickServe()}
             >
@@ -252,7 +246,7 @@ export function OverviewView({
           <button
             type="button"
             className="kpi-cell kpi-cell--clickable"
-            onClick={() => onNavigate('devices')}
+            onClick={() => onNavigate("devices")}
           >
             <span className="kpi-label">
               <span>在线设备</span>
@@ -261,15 +255,13 @@ export function OverviewView({
             <div className="kpi-value">
               {onlineDevices}/{devices.length}
             </div>
-            <div className="kpi-sub">
-              {account?.valid ? '查看同账号主机' : '登录后同步设备'}
-            </div>
+            <div className="kpi-sub">{account?.valid ? "查看同账号主机" : "登录后同步设备"}</div>
           </button>
 
           <button
             type="button"
             className="kpi-cell kpi-cell--clickable"
-            onClick={() => onNavigate('mappings')}
+            onClick={() => onNavigate("mappings")}
           >
             <span className="kpi-label">
               <span>转发端口</span>
@@ -282,7 +274,10 @@ export function OverviewView({
       </section>
 
       <div className="overview-grid">
-        <section className="uu-panel overview-panel overflow-hidden" aria-labelledby="active-tunnels-title">
+        <section
+          className="uu-panel overview-panel overflow-hidden"
+          aria-labelledby="active-tunnels-title"
+        >
           <div className="panel-head">
             <div>
               <h2 id="active-tunnels-title">活动隧道</h2>
@@ -303,7 +298,7 @@ export function OverviewView({
                   <Play className="w-3.5 h-3.5" />
                   新建设备连接
                 </UUButton>
-                <UUButton variant="secondary" size="sm" onClick={() => onNavigate('share')}>
+                <UUButton variant="secondary" size="sm" onClick={() => onNavigate("share")}>
                   前往远程协助
                 </UUButton>
               </div>
@@ -314,12 +309,12 @@ export function OverviewView({
                 const statusMeta = tunnelStatusMeta(tunnel.status);
                 const pathMeta = pathModeMeta(tunnel.path_mode, tunnel.transport);
                 const rttText = formatRTT(tunnel.rtt_ms);
-                const isActive =
-                  tunnel.status === 'running' ||
-                  tunnel.status === 'starting' ||
-                  tunnel.status === 'reconnecting';
+                const isActive = isActiveTunnel(tunnel);
                 const rules = tunnel.rules || [];
                 const visibleRules = rules.slice(0, 3);
+                const hasQUIC = tunnel.session_stats?.some(
+                  (session) => session.tcp_protocol === "quic",
+                );
                 const logKeyword = tunnel.device_id || tunnel.share_id || tunnel.id;
 
                 return (
@@ -335,12 +330,13 @@ export function OverviewView({
                           {isActive && (
                             <span className={`uu-status-tag uu-status-tag--${pathMeta.tone}`}>
                               {pathMeta.label}
-                              {rttText ? ` · ${rttText}` : ''}
+                              {rttText ? ` · ${rttText}` : ""}
                             </span>
                           )}
                         </div>
                         <div className="tunnel-item-sub">
                           <span>{tunnelKindLabel(tunnel.kind)}</span>
+                          {tunnel.official && <span>UU 官方协议</span>}
                           {tunnel.device_id && (
                             <span className="font-mono-code">{tunnel.device_id}</span>
                           )}
@@ -394,18 +390,19 @@ export function OverviewView({
                       <div className="tunnel-telemetry-line">
                         <span>
                           活跃流 {tunnel.active_streams ?? 0}
-                          {typeof tunnel.total_streams === 'number'
+                          {typeof tunnel.total_streams === "number"
                             ? ` (总 ${tunnel.total_streams})`
-                            : ''}
+                            : ""}
                         </span>
                         <span>
                           ↑ {formatRate(tunnel.tx_bps)} · ↓ {formatRate(tunnel.rx_bps)}
                         </span>
                         <span>
-                          累计 {formatBytes((tunnel.bytes_sent || 0) + (tunnel.bytes_received || 0))}
+                          累计{" "}
+                          {formatBytes((tunnel.bytes_sent || 0) + (tunnel.bytes_received || 0))}
                         </span>
                         <span>
-                          会话 {tunnel.active_sessions ?? '—'}/{tunnel.sessions}
+                          会话 {tunnel.active_sessions ?? "—"}/{tunnel.sessions}
                         </span>
                       </div>
                     )}
@@ -413,7 +410,12 @@ export function OverviewView({
                     {isActive && !!tunnel.session_stats?.length && (
                       <details className="tunnel-session-details">
                         <summary>会话明细</summary>
-                        <div className="table-scroll">
+                        <div
+                          className="table-scroll"
+                          role="region"
+                          aria-label="会话明细"
+                          tabIndex={0}
+                        >
                           <table className="data-table" aria-label="各会话的传输状态">
                             <thead>
                               <tr>
@@ -421,30 +423,65 @@ export function OverviewView({
                                 <th scope="col">选中路径（本地 → 对端）</th>
                                 <th scope="col">选路依据</th>
                                 <th scope="col">活跃流</th>
-                                <th scope="col">SCTP RTT</th>
+                                <th scope="col">TCP 承载</th>
+                                <th scope="col">平滑 RTT</th>
                                 <th scope="col">探测超时 / 总数</th>
-                                <th scope="col">发送窗口</th>
+                                <th scope="col">SCTP 拥塞窗口</th>
+                                {hasQUIC && <th scope="col">QUIC 丢包数</th>}
                                 <th scope="col">ICE 收 / 发</th>
                               </tr>
                             </thead>
                             <tbody>
                               {tunnel.session_stats.map((session) => (
                                 <tr key={session.id}>
-                                  <th scope="row">{session.slot ? `${session.slot} · ` : ''}{session.id}</th>
-                                  <td>{session.local_addr ?? '—'} → {session.remote_addr ?? '—'}</td>
-                                  <td>{session.ice ? ({
-                                    server_requires_relay: '服务端要求中继',
-                                    local_relay_policy: '本端要求中继',
-                                    direct_checks_failed: '直连检查全部失败',
-                                    ice_selected_relay: 'ICE 选中中继',
-                                    direct: '已直连',
-                                    no_selected_pair: '尚未选定路径',
-                                  }[session.ice.route] ?? session.ice.route) : '—'}</td>
+                                  <th scope="row">
+                                    {session.slot ? `${session.slot} · ` : ""}
+                                    {session.id}
+                                  </th>
+                                  <td>
+                                    {session.local_addr ?? "—"} → {session.remote_addr ?? "—"}
+                                  </td>
+                                  <td>
+                                    {session.ice
+                                      ? ({
+                                          server_requires_relay: "服务端要求中继",
+                                          local_relay_policy: "本端要求中继",
+                                          direct_checks_failed: "直连检查全部失败",
+                                          ice_selected_relay: "ICE 选中中继",
+                                          direct: "已直连",
+                                          no_selected_pair: "尚未选定路径",
+                                        }[session.ice.route] ?? session.ice.route)
+                                      : "—"}
+                                  </td>
                                   <td>{session.active_streams}</td>
-                                  <td>{formatRTT(session.sctp?.smoothed_rtt_ms) || '—'}</td>
-                                  <td>{session.probe ? `${session.probe.timeouts} / ${session.probe.samples}` : '—'}</td>
-                                  <td>{session.sctp ? formatBytes(session.sctp.congestion_window_bytes) : '—'}</td>
-                                  <td>{formatBytes(session.bytes_received ?? 0)} / {formatBytes(session.bytes_sent ?? 0)}</td>
+                                  <td>{session.tcp_protocol?.toUpperCase() ?? "—"}</td>
+                                  <td>
+                                    {formatRTT(
+                                      session.tcp_protocol &&
+                                        session[session.tcp_protocol]?.smoothed_rtt_ms,
+                                    ) || "—"}
+                                  </td>
+                                  <td>
+                                    {session.probe
+                                      ? `${session.probe.timeouts} / ${session.probe.samples}`
+                                      : "—"}
+                                  </td>
+                                  <td>
+                                    {session.tcp_protocol === "sctp" && session.sctp
+                                      ? formatBytes(session.sctp.congestion_window_bytes)
+                                      : "—"}
+                                  </td>
+                                  {hasQUIC && (
+                                    <td>
+                                      {session.tcp_protocol === "quic"
+                                        ? (session.quic?.packets_lost ?? "—")
+                                        : "—"}
+                                    </td>
+                                  )}
+                                  <td>
+                                    {formatBytes(session.bytes_received ?? 0)} /{" "}
+                                    {formatBytes(session.bytes_sent ?? 0)}
+                                  </td>
                                 </tr>
                               ))}
                             </tbody>
@@ -462,7 +499,7 @@ export function OverviewView({
                             <button
                               type="button"
                               className="endpoint-chip-copy"
-                              onClick={() => void handleCopy('本地监听地址', localAddr)}
+                              onClick={() => void handleCopy("本地监听地址", localAddr)}
                               title={`点击复制 ${localAddr}`}
                             >
                               <span>{localAddr}</span>
@@ -491,7 +528,7 @@ export function OverviewView({
                           <button
                             type="button"
                             className="endpoint-chip-copy"
-                            onClick={() => void handleCopy('协助 ID', tunnel.share_id)}
+                            onClick={() => void handleCopy("协助 ID", tunnel.share_id)}
                           >
                             <span>协助 ID {formatConnectID(tunnel.share_id)}</span>
                             <Copy className="w-3 h-3 opacity-70" />
@@ -505,7 +542,7 @@ export function OverviewView({
                             type="button"
                             className="endpoint-chip-copy"
                             onClick={() =>
-                              void handleCopy('验证码', tunnel.share_code || tunnel.custom_code)
+                              void handleCopy("验证码", tunnel.share_code || tunnel.custom_code)
                             }
                           >
                             <span>验证码 {tunnel.share_code || tunnel.custom_code}</span>
@@ -532,7 +569,7 @@ export function OverviewView({
                             <ChevronRight className="uu-disclosure-chevron" />
                             <span>
                               连接详情
-                              {rules.length > 3 ? `与全部 ${rules.length} 条端口映射` : ''}
+                              {rules.length > 3 ? `与全部 ${rules.length} 条端口映射` : ""}
                             </span>
                             {tunnel.lan_discovery && (
                               <span className="uu-disclosure-meta">LAN 广播已开启</span>
@@ -548,7 +585,7 @@ export function OverviewView({
                                       <button
                                         type="button"
                                         className="endpoint-chip-copy"
-                                        onClick={() => void handleCopy('本地监听地址', localAddr)}
+                                        onClick={() => void handleCopy("本地监听地址", localAddr)}
                                       >
                                         <span>{localAddr}</span>
                                         <Copy className="w-3 h-3 opacity-70" />
@@ -578,13 +615,15 @@ export function OverviewView({
                               <div className="tunnel-kv-item">
                                 <span className="tunnel-kv-label">传输策略</span>
                                 <span className="tunnel-kv-value">
-                                  {tunnel.transport === 'relay' ? '强制 TURN 中继' : '自动 P2P 优先'}
+                                  {tunnel.transport === "relay"
+                                    ? "强制 TURN 中继"
+                                    : "自动 P2P 优先"}
                                 </span>
                               </div>
                               <div className="tunnel-kv-item">
                                 <span className="tunnel-kv-label">累计收 / 发</span>
                                 <span className="tunnel-kv-value">
-                                  ↓ {formatBytes(tunnel.bytes_received)} / ↑{' '}
+                                  ↓ {formatBytes(tunnel.bytes_received)} / ↑{" "}
                                   {formatBytes(tunnel.bytes_sent)}
                                 </span>
                               </div>
@@ -592,7 +631,7 @@ export function OverviewView({
                                 <div className="tunnel-kv-item">
                                   <span className="tunnel-kv-label">Minecraft 局域网广播</span>
                                   <span className="tunnel-kv-value">
-                                    {tunnel.lan_motd || '默认房间名'}
+                                    {tunnel.lan_motd || "默认房间名"}
                                   </span>
                                 </div>
                               )}
@@ -608,13 +647,16 @@ export function OverviewView({
           )}
         </section>
 
-        <section className="uu-panel overview-panel overflow-hidden" aria-labelledby="runtime-events-title">
+        <section
+          className="uu-panel overview-panel overflow-hidden"
+          aria-labelledby="runtime-events-title"
+        >
           <div className="panel-head">
             <div>
               <h2 id="runtime-events-title">实时运行事件</h2>
               <p>ICE 协商、会话池扩容与端口转发日志</p>
             </div>
-            <button type="button" className="text-action" onClick={() => onNavigate('logs')}>
+            <button type="button" className="text-action" onClick={() => onNavigate("logs")}>
               完整日志
               <ArrowRight />
             </button>

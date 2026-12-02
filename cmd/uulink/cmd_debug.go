@@ -6,7 +6,7 @@ import "github.com/wsyzxjn/uulink/pkg/api"
 // The group is hidden from the command listing but always available.
 
 func debugCommand() *command {
-	return &command{
+	debug := &command{
 		name:    "debug",
 		summary: "Same-host debugging helpers",
 		hidden:  true,
@@ -24,4 +24,6 @@ func debugCommand() *command {
 			},
 		},
 	}
+	addFrameInspector(debug)
+	return debug
 }

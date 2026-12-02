@@ -1,5 +1,4 @@
-// Package mixkcp implements the UU Remote "mix-kcp" wire format observed on
-// the PM (port mapping) UDP transport.
+// Package mixkcp splits UDP samples recorded during earlier UU Remote research.
 //
 // This is a structural codec only. Session headers and the first byte come
 // from each datagram, not from a universal sample. Encryption and the rolling
@@ -16,7 +15,7 @@ const HeaderLen = 18
 
 // Frame is a parsed mix-kcp datagram.
 type Frame struct {
-	Cmd     byte   // byte 0: rolling command/checksum
+	Cmd     byte   // byte 0 as captured
 	Session []byte // bytes 1..17 inclusive (17 bytes)
 	Payload []byte // bytes 18+ (encrypted)
 }

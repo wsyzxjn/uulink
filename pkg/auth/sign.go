@@ -277,14 +277,11 @@ func (m *PortMapping) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	m.Protocol = raw.Protocol
-	m.SessionSlot = raw.SessionSlot
-	m.RuleID = raw.RuleID
-	m.LocalHost = raw.LocalHost
-	m.RemoteHost = raw.RemoteHost
-	m.LocalRange = raw.LocalRange
-	m.RemoteRange = raw.RemoteRange
-	m.Range = raw.Range
+	*m = PortMapping{
+		Protocol: raw.Protocol, SessionSlot: raw.SessionSlot, RuleID: raw.RuleID,
+		LocalHost: raw.LocalHost, RemoteHost: raw.RemoteHost,
+		LocalRange: raw.LocalRange, RemoteRange: raw.RemoteRange, Range: raw.Range,
+	}
 
 	if raw.LocalPort != nil {
 		switch v := raw.LocalPort.(type) {

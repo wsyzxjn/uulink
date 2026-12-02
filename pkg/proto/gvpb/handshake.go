@@ -1,6 +1,9 @@
 package gvpb
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"strconv"
+)
 
 // DefaultCapabilities encodes the negotiated feature schema observed in the
 // compatible official client. Unknown enum meanings remain documented by field
@@ -60,4 +63,58 @@ func appendFieldBytes(b []byte, field uint64, value []byte) []byte {
 	b = binary.AppendUvarint(b, field<<3|2)
 	b = binary.AppendUvarint(b, uint64(len(value)))
 	return append(b, value...)
+}
+
+func ControlHandshake(seq, timestamp uint64, capabilities []byte) []byte {
+	if capabilities == nil {
+		capabilities = DefaultCapabilities()
+	}
+	var out []byte
+	if seq != 0 {
+		out = appendFieldVarint(out, 1, seq)
+	}
+	out = appendFieldVarint(out, 2, timestamp)
+	return appendFieldBytes(out, 3, appendFieldBytes(nil, 4, capabilities))
+}
+
+func TextHandshake(seq, timestamp uint64) []byte {
+	out := appendFieldVarint(nil, 1, seq)
+	out = appendFieldVarint(out, 2, timestamp)
+	return appendFieldBytes(out, 13, appendFieldBytes(nil, 1, []byte{1, 2}))
+}
+
+func ControlEcho(data []byte, seq, timestamp uint64) []byte {
+	remoteSeq, _ := decodeVarint(wireField(data, 1, 0))
+	inner, _, _ := decodeBytesField(wireField(data, 3, 2), 2)
+	action, _ := decodeVarint(wireField(inner, 1, 0))
+	flags, _, _ := decodeBytesField(wireField(inner, 4, 2), 2)
+	if remoteSeq == 0 || action != 1 || len(flags) == 0 {
+		return nil
+	}
+	args := strconv.AppendUint([]byte(`{"seq":`), remoteSeq, 10)
+	response := appendFieldVarint(nil, 1, 1)
+	response = appendFieldBytes(response, 2, append(args, '}'))
+	response = appendFieldBytes(response, 4, flags)
+	header := appendFieldVarint(nil, 1, seq)
+	header = appendFieldVarint(header, 2, timestamp)
+	return appendFieldBytes(header, 3, response)
+}
+
+func wireField(data []byte, field, wire uint64) []byte {
+	for len(data) > 0 {
+		tag, count := decodeVarint(data)
+		if count == 0 {
+			break
+		}
+		data = data[count:]
+		size, err := skipField(data, tag&7)
+		if err != nil {
+			break
+		}
+		if tag == field<<3|wire {
+			return data[:size]
+		}
+		data = data[size:]
+	}
+	return nil
 }

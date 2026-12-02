@@ -13,6 +13,7 @@ package peer
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -127,6 +128,7 @@ func (a *ControlAckData) WebRTCICEServers() []webrtc.ICEServer {
 
 // Config for creating a controller Peer.
 type Config struct {
+	Official      *OfficialChannels
 	Platform      int
 	Capability    []byte
 	Network       settings.Network
@@ -144,6 +146,7 @@ type Config struct {
 
 // Peer manages the UU Remote WebRTC session as controller.
 type Peer struct {
+	official               *OfficialChannels
 	capability             []byte
 	network                settings.Network
 	sig                    *signaling.Client
@@ -158,6 +161,8 @@ type Peer struct {
 	versionName            string
 	effectiveTransportMode TransportMode
 	pc                     *webrtc.PeerConnection
+	quicCert               *tls.Certificate
+	quic                   quicTCP
 	control                datachannel.ReadWriteCloserDeadliner
 	controlReady           chan struct{}
 	transportStarted       time.Time
@@ -220,9 +225,25 @@ func newPeer(signal *signaling.Client, network settings.Network) *Peer {
 	}
 }
 
+func newConfiguredPeer(cfg *Config) (*Peer, error) {
+	network, err := cfg.Network.Resolve()
+	if err != nil {
+		return nil, err
+	}
+	p := newPeer(cfg.Signal, network)
+	p.official = cfg.Official
+	if network.EnableQUIC && p.official == nil {
+		p.quicCert, err = quicCertificate()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
 // NewController creates a controller peer and initiates the control handshake.
 func NewController(cfg *Config) (*Peer, error) {
-	network, err := cfg.Network.Resolve()
+	p, err := newConfiguredPeer(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -236,7 +257,6 @@ func NewController(cfg *Config) (*Peer, error) {
 		}
 	}
 
-	p := newPeer(cfg.Signal, network)
 	p.appControlID = appControlID
 	p.sdpOfferFile = cfg.SDPOfferFile
 	p.sdpAnswerFile = cfg.SDPAnswerFile
@@ -298,11 +318,10 @@ func NewController(cfg *Config) (*Peer, error) {
 // NewControlled creates a peer that answers a controller's soac offer. It is
 // the UULink-side replacement for running the official controlled client.
 func NewControlled(cfg *Config) (*Peer, error) {
-	network, err := cfg.Network.Resolve()
+	p, err := newConfiguredPeer(cfg)
 	if err != nil {
 		return nil, err
 	}
-	p := newPeer(cfg.Signal, network)
 	p.controlledReady = make(chan struct{})
 
 	cfg.Signal.On("be-controlled", p.handleControlledInfo)
@@ -478,7 +497,7 @@ func (p *Peer) Connect(iceServers []webrtc.ICEServer) error {
 	}
 	logging.Infof("[peer] transport mode=%s server_requires_relay=%v", mode.String(), serverRequiresRelay)
 
-	pc, err := newWebRTCAPI(p.network).NewPeerConnection(rtcCfg)
+	pc, err := p.newPeerConnection(rtcCfg)
 	if err != nil {
 		return fmt.Errorf("new peer connection: %w", err)
 	}
@@ -499,11 +518,17 @@ func (p *Peer) Connect(iceServers []webrtc.ICEServer) error {
 		p.setSelectedCandidatePair(pc, "controller", pair)
 	})
 	pc.OnDataChannel(p.acceptDataChannel)
-	control, err := pc.CreateDataChannel("control", nil)
-	if err != nil {
-		return fmt.Errorf("create control channel: %w", err)
+	if p.official != nil {
+		if err := p.official.open(p, pc); err != nil {
+			return err
+		}
+	} else {
+		control, err := pc.CreateDataChannel("control", nil)
+		if err != nil {
+			return fmt.Errorf("create control channel: %w", err)
+		}
+		p.attachControl(control)
 	}
-	p.attachControl(control)
 
 	offer, err := pc.CreateOffer(nil)
 	if err != nil {
@@ -514,7 +539,7 @@ func (p *Peer) Connect(iceServers []webrtc.ICEServer) error {
 	}
 
 	// Send soac offer with gzip SDP attachment
-	gz, err := gzipCompress([]byte(offer.SDP))
+	gz, err := gzipCompress([]byte(p.wireSDP(offer.SDP, nil)))
 	if err != nil {
 		return fmt.Errorf("gzip sdp: %w", err)
 	}
@@ -540,7 +565,7 @@ func (p *Peer) Connect(iceServers []webrtc.ICEServer) error {
 		complete := pc.LocalDescription()
 		offerData, err := json.Marshal(map[string]string{
 			"type": "offer",
-			"sdp":  complete.SDP,
+			"sdp":  p.wireSDP(complete.SDP, nil),
 		})
 		if err != nil {
 			return fmt.Errorf("marshal file offer: %w", err)
@@ -741,7 +766,7 @@ func (p *Peer) answerControlledOffer(msg soacEvent) error {
 
 	urls, source := p.controlledSTUNServers(msg)
 	logging.Infof("[peer] controlled STUN source=%s servers=%d", source, len(urls))
-	pc, err := newWebRTCAPI(p.network).NewPeerConnection(webrtc.Configuration{
+	pc, err := p.newPeerConnection(webrtc.Configuration{
 		ICEServers: stunServers(urls),
 	})
 	if err != nil {
@@ -777,7 +802,7 @@ func (p *Peer) answerControlledOffer(msg soacEvent) error {
 		return fmt.Errorf("set local answer: %w", err)
 	}
 
-	gz, err := gzipCompress([]byte(answer.SDP))
+	gz, err := gzipCompress([]byte(p.wireSDP(answer.SDP, &offer)))
 	if err != nil {
 		return fmt.Errorf("gzip answer: %w", err)
 	}
@@ -882,6 +907,8 @@ func (p *Peer) SelectedPairMode() string {
 type ConnectionStats struct {
 	State         string          `json:"state,omitempty"`
 	Mode          string          `json:"mode,omitempty"`
+	TCPProtocol   string          `json:"tcp_protocol,omitempty"`
+	QUIC          *QUICStats      `json:"quic,omitempty"`
 	RTTMs         float64         `json:"rtt_ms,omitempty"`
 	BytesSent     uint64          `json:"bytes_sent,omitempty"`
 	BytesReceived uint64          `json:"bytes_received,omitempty"`
@@ -929,6 +956,18 @@ func (p *Peer) statsForPair(pc *webrtc.PeerConnection, pair *webrtc.ICECandidate
 	if pc == nil || pc.ConnectionState() == webrtc.PeerConnectionStateClosed {
 		return stats
 	}
+	select {
+	case <-p.controlReady:
+		stats.TCPProtocol = "sctp"
+		p.mu.Lock()
+		transport := p.quic
+		p.mu.Unlock()
+		if transport != nil {
+			quicStats := transport.stats()
+			stats.TCPProtocol, stats.QUIC = "quic", &quicStats
+		}
+	default:
+	}
 	if stats.ICE == nil {
 		stats.ICE = &ICEDiagnostics{}
 	}
@@ -973,8 +1012,11 @@ func (diag *ICEDiagnostics) diagnose(report webrtc.StatsReport, mode string, pol
 
 func (p *Peer) PathQuality() (delay time.Duration, stalled bool) {
 	p.mu.Lock()
-	pc := p.pc
+	pc, transportQUIC := p.pc, p.quic
 	p.mu.Unlock()
+	if transportQUIC != nil {
+		return time.Duration(transportQUIC.stats().SmoothedRTTMs * float64(time.Millisecond)), false
+	}
 	if pc == nil || pc.SCTP() == nil {
 		return 0, false
 	}
@@ -1138,14 +1180,16 @@ func (p *Peer) Close() error {
 	p.mu.Lock()
 	select {
 	case <-p.statsDone:
+		p.mu.Unlock()
+		return nil
 	default:
 		close(p.statsDone)
 	}
+	pc, transport := p.pc, p.quic
 	p.mu.Unlock()
-
-	p.mu.Lock()
-	pc := p.pc
-	p.mu.Unlock()
+	if transport != nil {
+		transport.close()
+	}
 	if pc != nil {
 		return pc.Close()
 	}

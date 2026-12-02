@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import QRCode from 'qrcode';
+import { useEffect, useState } from "react";
+import QRCode from "qrcode";
 import {
   Cable,
   CheckCircle2,
@@ -14,19 +14,15 @@ import {
   Square,
   Terminal,
   Webhook,
-} from 'lucide-react';
-import type { ApiClient } from '@/lib/api';
+} from "lucide-react";
+import type { ApiClient } from "@/lib/api";
 import {
   copyToClipboard,
   formatConnectID,
   generateRandomCustomCode,
-} from '@/lib/format';
-import type {
-  AccountInfo,
-  ConfigPayload,
-  ManagedTunnel,
-  StartTunnelRequest,
-} from '@/types/uulink';
+  isActiveTunnel,
+} from "@/lib/format";
+import type { AccountInfo, ConfigPayload, ManagedTunnel, StartTunnelRequest } from "@/types/uulink";
 import {
   UUButton,
   UUInput,
@@ -35,7 +31,7 @@ import {
   UUTabs,
   UUTabsPanel,
   toast,
-} from '@/components/ui/Primitives';
+} from "@/components/ui/Primitives";
 
 interface ShareAssistViewProps {
   account: AccountInfo | null;
@@ -58,19 +54,19 @@ interface ParsedProbe {
 
 function parseProbeResponse(res: Record<string, unknown>): ParsedProbe {
   const raw = JSON.stringify(res, null, 2);
-  const data = (typeof res.data === 'object' && res.data !== null
-    ? res.data
-    : res) as Record<string, unknown>;
-  const code = typeof res.code === 'number' ? res.code : 0;
+  const data = (typeof res.data === "object" && res.data !== null ? res.data : res) as Record<
+    string,
+    unknown
+  >;
+  const code = typeof res.code === "number" ? res.code : 0;
   const controlMode =
-    typeof data.control_mode === 'string'
+    typeof data.control_mode === "string"
       ? data.control_mode
-      : typeof data.auth_mode === 'string'
+      : typeof data.auth_mode === "string"
         ? data.auth_mode
         : undefined;
-  const controllable =
-    typeof data.controllable === 'boolean' ? data.controllable : undefined;
-  const message = typeof res.msg === 'string' ? res.msg : undefined;
+  const controllable = typeof data.controllable === "boolean" ? data.controllable : undefined;
+  const message = typeof res.msg === "string" ? res.msg : undefined;
   return {
     ok: code === 0,
     controlMode,
@@ -90,35 +86,31 @@ export function ShareAssistView({
   onStopTunnel,
   onOpenLogin,
 }: ShareAssistViewProps) {
-  const [authMode, setAuthMode] = useState<'temporary' | 'custom' | 'both'>('custom');
-  const [customCode, setCustomCode] = useState(config?.custom_code || '');
+  const [authMode, setAuthMode] = useState<"temporary" | "custom" | "both">("custom");
+  const [customCode, setCustomCode] = useState(config?.custom_code || "");
   const [useAccount, setUseAccount] = useState(false);
-  const [serveSessions, setServeSessions] = useState('auto');
-  const [publishUrl, setPublishUrl] = useState('');
-  const [publishSecret, setPublishSecret] = useState('');
+  const [serveSessions, setServeSessions] = useState("auto");
+  const [publishUrl, setPublishUrl] = useState("");
+  const [publishSecret, setPublishSecret] = useState("");
   const [startingServe, setStartingServe] = useState(false);
   const [showQr, setShowQr] = useState(false);
-  const [qrUrl, setQrUrl] = useState('');
+  const [qrUrl, setQrUrl] = useState("");
 
-  const [joinTab, setJoinTab] = useState<'code' | 'remote_url'>('code');
-  const [joinId, setJoinId] = useState(config?.share_id || '');
-  const [joinCode, setJoinCode] = useState(config?.custom_code || config?.share_code || '');
-  const [configUrl, setConfigUrl] = useState('');
-  const [transport, setTransport] = useState<'auto' | 'relay'>('auto');
-  const [joinSessions, setJoinSessions] = useState('auto');
+  const [joinTab, setJoinTab] = useState<"code" | "remote_url">("code");
+  const [joinId, setJoinId] = useState(config?.share_id || "");
+  const [joinCode, setJoinCode] = useState(config?.custom_code || config?.share_code || "");
+  const [configUrl, setConfigUrl] = useState("");
+  const [transport, setTransport] = useState<"auto" | "relay">("auto");
+  const [joinSessions, setJoinSessions] = useState("auto");
   const [lanDiscovery, setLanDiscovery] = useState(false);
-  const [lanMotd, setLanMotd] = useState('');
+  const [lanMotd, setLanMotd] = useState("");
   const [joining, setJoining] = useState(false);
 
   const [probe, setProbe] = useState<ParsedProbe | null>(null);
   const [querying, setQuerying] = useState(false);
 
   const activeShareServe = tunnels.find(
-    (tunnel) =>
-      tunnel.kind === 'share_serve' &&
-      (tunnel.status === 'running' ||
-        tunnel.status === 'starting' ||
-        tunnel.status === 'reconnecting'),
+    (tunnel) => tunnel.kind === "share_serve" && isActiveTunnel(tunnel),
   );
 
   const displayShareId = activeShareServe?.share_id || config?.share_id;
@@ -131,11 +123,11 @@ export function ShareAssistView({
   const cliJoinCommand =
     displayShareId && displayCode
       ? `uulink share join -id ${displayShareId} -code ${displayCode}`
-      : '';
+      : "";
 
   useEffect(() => {
     if (!showQr || !displayShareId || !displayCode) {
-      setQrUrl('');
+      setQrUrl("");
       return;
     }
     let cancelled = false;
@@ -147,13 +139,13 @@ export function ShareAssistView({
     void QRCode.toDataURL(payload, {
       width: 200,
       margin: 1,
-      color: { dark: '#0f172a', light: '#ffffff' },
+      color: { dark: "#0f172a", light: "#ffffff" },
     })
       .then((url) => {
         if (!cancelled) setQrUrl(url);
       })
       .catch(() => {
-        if (!cancelled) setQrUrl('');
+        if (!cancelled) setQrUrl("");
       });
     return () => {
       cancelled = true;
@@ -174,9 +166,9 @@ export function ShareAssistView({
       `协助 ID: ${formatConnectID(displayShareId)} (${displayShareId})`,
       `验证码: ${displayCode}`,
       `CLI 命令: ${cliJoinCommand}`,
-    ].join('\n');
+    ].join("\n");
     if (await copyToClipboard(text)) {
-      toast.success({ title: '已复制完整分享信息', description: '可直接发送给协助伙伴' });
+      toast.success({ title: "已复制完整分享信息", description: "可直接发送给协助伙伴" });
     }
   };
 
@@ -184,10 +176,10 @@ export function ShareAssistView({
     setStartingServe(true);
     try {
       await onStartTunnel({
-        kind: 'share_serve',
+        kind: "share_serve",
         auth_mode: authMode,
-        custom: authMode === 'custom' || authMode === 'both',
-        custom_code: authMode === 'temporary' ? '' : customCode.trim(),
+        custom: authMode === "custom" || authMode === "both",
+        custom_code: authMode === "temporary" ? "" : customCode.trim(),
         use_account: useAccount,
         sessions: serveSessions,
         publish_url: publishUrl.trim() || undefined,
@@ -202,23 +194,23 @@ export function ShareAssistView({
   const handleJoinShare = async () => {
     if (!account?.logged_in) {
       toast.info({
-        title: '控制端需要先登录',
-        description: 'UU 远程服务端限制访客身份加入协助，请先登录账号。',
+        title: "控制端需要先登录",
+        description: "UU 远程服务端限制访客身份加入协助，请先登录账号。",
       });
       onOpenLogin();
       return;
     }
 
-    if (joinTab === 'code') {
+    if (joinTab === "code") {
       if (!joinId.trim() || !joinCode.trim()) {
-        toast.error({ title: '请填写完整的连接 ID 与验证码' });
+        toast.error({ title: "请填写完整的连接 ID 与验证码" });
         return;
       }
       setJoining(true);
       try {
         await onStartTunnel({
-          kind: 'share_join',
-          share_id: joinId.replace(/\s+/g, ''),
+          kind: "share_join",
+          share_id: joinId.replace(/\s+/g, ""),
           share_code: joinCode.trim(),
           transport,
           sessions: joinSessions,
@@ -233,13 +225,13 @@ export function ShareAssistView({
     }
 
     if (!configUrl.trim()) {
-      toast.error({ title: '请输入远程配置 URL 或本地 JSON 路径' });
+      toast.error({ title: "请输入远程配置 URL 或本地 JSON 路径" });
       return;
     }
     setJoining(true);
     try {
       await onStartTunnel({
-        kind: 'connect',
+        kind: "connect",
         config_url: configUrl.trim(),
         transport,
         sessions: joinSessions,
@@ -252,9 +244,9 @@ export function ShareAssistView({
   };
 
   const handleQueryShareInfo = async () => {
-    const cleanId = joinId.replace(/\s+/g, '');
+    const cleanId = joinId.replace(/\s+/g, "");
     if (!cleanId) {
-      toast.error({ title: '请先输入协助连接 ID' });
+      toast.error({ title: "请先输入协助连接 ID" });
       return;
     }
     setQuerying(true);
@@ -264,8 +256,8 @@ export function ShareAssistView({
         setProbe(
           parseProbeResponse({
             code: 0,
-            msg: 'ok',
-            data: { connect_id: cleanId, control_mode: 'custom', controllable: true },
+            msg: "ok",
+            data: { connect_id: cleanId, control_mode: "custom", controllable: true },
           }),
         );
         return;
@@ -274,7 +266,7 @@ export function ShareAssistView({
       setProbe(parseProbeResponse(res));
     } catch (err) {
       toast.error({
-        title: '查询协助信息失败',
+        title: "查询协助信息失败",
         description: err instanceof Error ? err.message : String(err),
       });
     } finally {
@@ -300,9 +292,9 @@ export function ShareAssistView({
               <h2 id="share-serve-title">允许协助本机</h2>
               <p>开启协助服务后，对方使用协助 ID 与验证码即可连接。</p>
             </div>
-            <span className={`uu-status-tag ${activeShareServe ? 'uu-status-tag--success' : ''}`}>
-              <span className={`state-dot ${activeShareServe ? 'is-live' : 'state-stopped'}`} />
-              {activeShareServe ? '服务运行中' : '未开启'}
+            <span className={`uu-status-tag ${activeShareServe ? "uu-status-tag--success" : ""}`}>
+              <span className={`state-dot ${activeShareServe ? "is-live" : "state-stopped"}`} />
+              {activeShareServe ? "服务运行中" : "未开启"}
             </span>
           </div>
 
@@ -311,13 +303,13 @@ export function ShareAssistView({
               <div>
                 <span className="credential-label">协助 ID</span>
                 <div className="credential-value-row">
-                  <span className={`credential-value ${displayShareId ? 'is-accent' : ''}`}>
+                  <span className={`credential-value ${displayShareId ? "is-accent" : ""}`}>
                     {formatConnectID(displayShareId)}
                   </span>
                   <button
                     type="button"
                     className="row-action"
-                    onClick={() => void handleCopy('协助 ID', displayShareId)}
+                    onClick={() => void handleCopy("协助 ID", displayShareId)}
                     disabled={!displayShareId}
                     title="复制协助 ID"
                     aria-label="复制协助 ID"
@@ -329,11 +321,11 @@ export function ShareAssistView({
               <div>
                 <span className="credential-label">验证码</span>
                 <div className="credential-value-row">
-                  <span className="credential-value">{displayCode || '--------'}</span>
+                  <span className="credential-value">{displayCode || "--------"}</span>
                   <button
                     type="button"
                     className="row-action"
-                    onClick={() => void handleCopy('验证码', displayCode)}
+                    onClick={() => void handleCopy("验证码", displayCode)}
                     disabled={!displayCode}
                     title="复制验证码"
                     aria-label="复制验证码"
@@ -351,12 +343,12 @@ export function ShareAssistView({
                   复制完整分享文案
                 </UUButton>
                 <UUButton
-                  variant={showQr ? 'outline' : 'ghost'}
+                  variant={showQr ? "outline" : "ghost"}
                   size="sm"
                   onClick={() => setShowQr((v) => !v)}
                 >
                   <QrCode className="w-3.5 h-3.5" />
-                  {showQr ? '收起二维码' : '协助二维码'}
+                  {showQr ? "收起二维码" : "协助二维码"}
                 </UUButton>
               </div>
             )}
@@ -368,7 +360,8 @@ export function ShareAssistView({
                 </div>
                 <div className="text-[13px] text-[var(--uu-text-secondary)]">
                   <div className="font-semibold text-[var(--uu-text)] mb-1">扫码获取连接凭证</div>
-                  包含当前协助 ID、验证码及对应的 <code className="font-mono-code">uulink share join</code> 命令。
+                  包含当前协助 ID、验证码及对应的{" "}
+                  <code className="font-mono-code">uulink share join</code> 命令。
                 </div>
               </div>
             )}
@@ -380,7 +373,7 @@ export function ShareAssistView({
               <UUButton
                 variant="ghost"
                 size="sm"
-                onClick={() => void handleCopy('CLI 命令', cliJoinCommand)}
+                onClick={() => void handleCopy("CLI 命令", cliJoinCommand)}
               >
                 <Terminal className="w-3.5 h-3.5" />
                 复制命令
@@ -398,9 +391,9 @@ export function ShareAssistView({
                 onValueChange={setAuthMode}
                 ariaLabel="验证模式"
                 options={[
-                  { value: 'custom', label: '固定验证码', description: '重启后保持同一 ID 与密码' },
-                  { value: 'temporary', label: '临时协助码', description: '每次启动生成一次性码' },
-                  { value: 'both', label: '固定与临时', description: '两种验证码均可加入' },
+                  { value: "custom", label: "固定验证码", description: "重启后保持同一 ID 与密码" },
+                  { value: "temporary", label: "临时协助码", description: "每次启动生成一次性码" },
+                  { value: "both", label: "固定与临时", description: "两种验证码均可加入" },
                 ]}
               />
             </div>
@@ -413,16 +406,16 @@ export function ShareAssistView({
                 onValueChange={setServeSessions}
                 ariaLabel="中继并发池"
                 options={[
-                  { value: 'auto', label: '自动按需扩容' },
-                  { value: '1', label: '1 条会话' },
-                  { value: '4', label: '4 条会话' },
-                  { value: '8', label: '8 条会话' },
+                  { value: "auto", label: "自动按需扩容" },
+                  { value: "1", label: "1 条会话" },
+                  { value: "4", label: "4 条会话" },
+                  { value: "8", label: "8 条会话" },
                 ]}
               />
             </div>
           </div>
 
-          {authMode !== 'temporary' && (
+          {authMode !== "temporary" && (
             <div className="field mt-4">
               <label className="field-label">自定义验证码</label>
               <div className="input-with-action">
@@ -464,7 +457,7 @@ export function ShareAssistView({
               <ChevronRight className="uu-disclosure-chevron" />
               <Webhook className="w-3.5 h-3.5 text-[var(--uu-text-muted)]" />
               <span>Webhook 房间信息推送</span>
-              <span className="uu-disclosure-meta">{publishUrl ? '已填写' : '可选'}</span>
+              <span className="uu-disclosure-meta">{publishUrl ? "已填写" : "可选"}</span>
             </summary>
             <div className="uu-disclosure-body">
               <div className="form-grid">
@@ -531,8 +524,12 @@ export function ShareAssistView({
               value={joinTab}
               onValueChange={setJoinTab}
               tabs={[
-                { value: 'code', label: '协助码加入', icon: <KeyRound className="w-3.5 h-3.5" /> },
-                { value: 'remote_url', label: '远程配置 URL', icon: <Globe className="w-3.5 h-3.5" /> },
+                { value: "code", label: "协助码加入", icon: <KeyRound className="w-3.5 h-3.5" /> },
+                {
+                  value: "remote_url",
+                  label: "远程配置 URL",
+                  icon: <Globe className="w-3.5 h-3.5" />,
+                },
               ]}
             >
               <UUTabsPanel value="code">
@@ -579,7 +576,7 @@ export function ShareAssistView({
                       <div className="probe-result-row">
                         <span className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--uu-text)]">
                           <CheckCircle2 className="w-4 h-4 text-[var(--uu-signal-text)]" />
-                          {probe.ok ? '探测成功，目标协助节点可达' : probe.message || '探测异常'}
+                          {probe.ok ? "探测成功，目标协助节点可达" : probe.message || "探测异常"}
                         </span>
                         <div className="flex flex-wrap gap-1.5">
                           {probe.controlMode && (
@@ -587,11 +584,11 @@ export function ShareAssistView({
                               模式: {probe.controlMode}
                             </span>
                           )}
-                          {typeof probe.controllable === 'boolean' && (
+                          {typeof probe.controllable === "boolean" && (
                             <span
-                              className={`uu-status-tag ${probe.controllable ? 'uu-status-tag--success' : 'uu-status-tag--warning'}`}
+                              className={`uu-status-tag ${probe.controllable ? "uu-status-tag--success" : "uu-status-tag--warning"}`}
                             >
-                              {probe.controllable ? '允许被控' : '暂不可控'}
+                              {probe.controllable ? "允许被控" : "暂不可控"}
                             </span>
                           )}
                         </div>
@@ -643,8 +640,8 @@ export function ShareAssistView({
                 onValueChange={setTransport}
                 ariaLabel="传输路径"
                 options={[
-                  { value: 'auto', label: '自动，P2P 优先' },
-                  { value: 'relay', label: '强制 TURN 中继' },
+                  { value: "auto", label: "自动，P2P 优先" },
+                  { value: "relay", label: "强制 TURN 中继" },
                 ]}
               />
             </div>
@@ -657,10 +654,10 @@ export function ShareAssistView({
                 onValueChange={setJoinSessions}
                 ariaLabel="并发会话"
                 options={[
-                  { value: 'auto', label: '自动，默认上限 4' },
-                  { value: '1', label: '1 条会话' },
-                  { value: '4', label: '4 条会话' },
-                  { value: '8', label: '8 条会话' },
+                  { value: "auto", label: "自动，默认上限 4" },
+                  { value: "1", label: "1 条会话" },
+                  { value: "4", label: "4 条会话" },
+                  { value: "8", label: "8 条会话" },
                 ]}
               />
             </div>
@@ -698,7 +695,7 @@ export function ShareAssistView({
               onClick={() => void handleJoinShare()}
             >
               <Cable className="w-4 h-4" />
-              {joinTab === 'code' ? '加入协助隧道' : '加载配置并连接'}
+              {joinTab === "code" ? "加入协助隧道" : "加载配置并连接"}
             </UUButton>
           </div>
         </section>

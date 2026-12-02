@@ -58,7 +58,10 @@ been checked against the official registration, guest and room APIs.
 Unbound identities are saved with `unbound_platform`. Changing platforms creates
 a fresh compatible client/device identity; a share's connect ID can therefore
 change. Existing Windows `MG-` identities are reused when Windows stays selected.
-The ordinary `serve` command also saves the identity returned by registration.
+The ordinary `serve` command saves the identity returned by registration while
+preserving later edits to the configuration. An accountless `share serve` saves
+its device under `unbound_client_id`, `unbound_device_id` and `unbound_platform`.
+The account's primary device and login remain available to other tunnels.
 Failed registrations do not replace saved IDs. Device IDs, client IDs and the
 derived MAC remain unique to the installation; metadata cannot replace them.
 `hostname` still controls the name.
@@ -82,6 +85,7 @@ resolved network defaults explicit in the saved file.
 | `udp_buffer_bytes` | 4194304 | 1–67108864 |
 | `udp_idle_timeout_seconds` | 60 | 1–86400 |
 | `path_probe_interval_seconds` | 0 (off) | 1–3600 |
+| `enable_quic` | `false` | `true` or `false` |
 | `sctp_receive_buffer_bytes` | 4194304 | 1–67108864 |
 | `sctp_min_cwnd_bytes` | 131072 | 1–16777216 |
 | `sctp_cwnd_ca_step_bytes` | 32768 | 1–16777216 |
@@ -189,6 +193,13 @@ The other direction can continue until its own EOF. After a half-close,
 
 ## Transport mappings
 
+`POST /api/tunnels` uses the saved mappings when both `mappings` and
+`use_config_mappings` are omitted. An explicit `mappings` list supplies the
+local listeners, including an empty list for inbound-only forwarding.
+`use_config_mappings: false` also starts without local listeners when no list
+is supplied. `PUT /api/config` updates the supplied settings, including
+individual fields in `network`. Omitted fields keep their saved values.
+
 `-mapping udp/5353:53` forwards UDP datagrams. The equivalent mapping in the
 configuration editor or API has `"protocol":"udp"`, `"local_port":5353` and
 `"remote_port":53`. TCP is the default. Each UDP source gets its own unordered
@@ -212,6 +223,25 @@ separate unordered channel with zero retransmissions. `session_stats[].probe`
 reports completed samples, two-second timeouts and the last successful RTT.
 The timeout fraction measures missed or late round trips in either direction,
 including local queues. One endpoint can enable sampling independently.
+
+### Experimental QUIC for TCP forwarding
+
+Build each uulink endpoint with `python3 build/quic/go.py build -o uulink ./cmd/uulink`
+and set `"enable_quic": true` inside each endpoint's `network` configuration.
+When both peers advertise support, each forwarded TCP connection uses one
+bidirectional QUIC stream on the selected ICE candidate pair. QUIC authenticates
+both peers with the session's verified WebRTC certificates. Control and UDP
+forwarding continue over their WebRTC DataChannels. The ordinary configuration,
+a single opted-in endpoint, and `-official` use SCTP for TCP forwarding.
+
+The default build returns a configuration error before starting a native tunnel
+with `enable_quic`. An official-mode tunnel can still start using SCTP.
+`GET /api/tunnels` reports the selected protocol in `session_stats[].tcp_protocol`.
+The dashboard's session table shows that protocol and its smoothed RTT.
+For QUIC sessions, `session_stats[].quic` includes wire bytes, lost packets, and
+smoothed RTT. The build helper adds a packet endpoint to a temporary copy of the
+pinned Pion dependency. Run its integration tests with
+`python3 build/quic/go.py test ./pkg/peer -run TestQUICTCPNegotiation`.
 
 ### Single-stream bonding with Aggligator
 
@@ -255,6 +285,38 @@ For an idle connection receiving traffic from the serving side, set
 `PersistentKeepalive = 25` on the controller, below the UDP mapping idle timeout.
 WireGuard owns the TUN interface and routes. uulink carries its UDP packets.
 
+## Official port mapping
+
+For a same-account device, select `-official` on the uulink endpoint that
+talks to a UU Remote peer. To connect to an existing official mapping,
+use its numeric rule ID and its target host and port. For example, substitute
+the device and mapping IDs in this invocation with the values for your peer.
+
+```sh
+uulink connect -device "$DEVICE_ID" -official -rule-id "$RULE_ID" -mapping 1445:445
+```
+
+`uulink serve -official` accepts the same channel family. The control API
+accepts `"official":true` when starting a same-account `connect` or `serve`
+tunnel. Both directions share the normal target-host and allowed-port policy.
+The official mode uses one session and supports TCP. Its FILE channel carries
+the port-mapping protobuf with SYN, SYN_ACK, DATA, DATA_ACK and FIN. The sender
+waits for SYN_ACK. The receiver acknowledges DATA after writing it to TCP.
+uulink controllers and controlled peers allocate outgoing stream IDs from
+separate ranges and reserve low IDs for peers that count up from one. Either
+end can open a connection for the same rule while the other is opening one.
+
+The wire tests include captured official CONNECT, DATA and FIN messages.
+On December 2, 2026, the uulink controller forwarded TCP through the official
+macOS 4.48.4 (636) controlled client. A loopback echo service returned 64 KiB
+and 4 MiB of random data with matching SHA-256 hashes over SCTP. With the
+official desktop client in the controller role, its offer advertised Mix-KCP v2
+and QUIC. It also opened the FILE channel over SCTP when uulink answered with
+SCTP alone. A mapping initiated by the uulink controlled peer in that desktop
+session timed out. A separate three-round test paired this build with v0.4.1
+and swapped controller roles. Both ends opened the same rule concurrently.
+All twelve 8 MiB transfers completed TCP half-close and matched SHA-256.
+
 ## Protocol experiments
 
 Experimental commands require `go build -tags experiments ./cmd/uulink`.
@@ -264,6 +326,21 @@ session header or first-byte value is never substituted automatically. The tool
 does not construct ciphertext from plaintext, and a reply is not classified as
 SYN_ACK from an undocumented byte value. This is a raw replay diagnostic, not
 working UDP port forwarding; upstream acceptance is not guaranteed.
+
+`uulink debug inspect-frame -input frame.bin` reads an unpacked port-mapping
+protobuf or a PCK v2 transport datagram offline. UU Remote 4.48.4 uses the
+four bytes `PCK\x02` before a 24-byte KCP header. The `V3` seen in hex dumps
+is part of the little-endian conversation ID `0x00023356`. The inspector
+reports `conv` and an ordered `segments` array. Each segment includes its
+command, fragment count, window, timestamp (`ts`), sequence number (`sn`),
+next unacknowledged sequence number (`una`) and payload length. The supported
+commands are PUSH, ACK, WASK, WINS and the observed retransmitted PUSH (`0x55`).
+Other vendor commands return an explicit error.
+
+The `-format mixkcp` option describes the leading byte and size breakdown of
+five historical UDP samples with 17 repeated bytes after the first byte.
+Their transport identity remains undetermined. Use `auto` or `pck` for the KCP
+segments produced by the official library.
 
 Relevant offline checks:
 

@@ -85,8 +85,10 @@ func TestPoolUsesMeasuredDelayAndBackpressure(t *testing.T) {
 		t.Fatal("equally loaded paths should prefer lower delay, then balance active flows")
 	}
 	fast.peer = measuredPeer{delay: time.Millisecond, stalled: true}
-	if pool.acquireSlot(0) != slow || pool.acquireSlot(0) != slow {
-		t.Fatal("scheduled an automatic flow onto a stalled path")
+	for range 2 {
+		if pool.acquireSlot(0) != slow {
+			t.Fatal("scheduled an automatic flow onto a stalled path")
+		}
 	}
 	if pool.acquireSlot(fast.slot) != fast {
 		t.Fatal("explicitly pinned flow changed paths")

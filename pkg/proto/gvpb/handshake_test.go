@@ -47,6 +47,15 @@ func mustHex(t *testing.T, s string) []byte {
 	return b
 }
 
+func TestControlEchoUsesRemoteSequenceAndFlags(t *testing.T) {
+	input := mustHex(t, "08291a080801220410f20101")
+	got := ControlEcho(input, 3, 1234)
+	want := mustHex(t, "080310d2091a140801120a7b22736571223a34317d220410f20101")
+	if !bytes.Equal(got, want) || ControlEcho(ControlHandshake(1, 1234, nil), 3, 1234) != nil {
+		t.Fatalf("control echo %x, want %x", got, want)
+	}
+}
+
 func pbBytesField(data []byte, want uint64) ([]byte, bool) {
 	pos := 0
 	for pos < len(data) {

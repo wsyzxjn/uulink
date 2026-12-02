@@ -5,10 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"os"
-	"os/signal"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/wsyzxjn/uulink/pkg/api"
@@ -35,12 +32,7 @@ func waitRecovery(ctx context.Context, delay time.Duration) bool {
 }
 
 func recoveryDelay(attempt int) time.Duration {
-	if attempt > 6 {
-		attempt = 6
-	}
-	if attempt < 0 {
-		attempt = 0
-	}
+	attempt = min(max(attempt, 0), 6)
 	base := min(time.Second*time.Duration(1<<attempt), 60*time.Second)
 	return min(base+time.Duration(rand.Int64N(int64(base/5)+1)), 60*time.Second)
 }
@@ -50,19 +42,7 @@ func recoveryDelayForError(err error, attempt int) time.Duration {
 	if errors.As(err, &respErr) {
 		switch respErr.Code {
 		case api.CodeTooFrequent:
-			// Rate limit cool-down: NetEase risk control penalty windows can last
-			// 10-15 minutes. Back off up to 15 minutes to allow the penalty window
-			// to naturally expire without continuous client resets.
-			delays := [...]time.Duration{
-				1 * time.Minute,
-				2 * time.Minute,
-				5 * time.Minute,
-				10 * time.Minute,
-				15 * time.Minute,
-			}
-			idx := min(attempt, len(delays)-1)
-			base := delays[idx]
-			return base + time.Duration(rand.Int64N(int64(15*time.Second)+1))
+			return longCooldown(attempt)
 		case api.CodeControlledDeviceOffline:
 			// When the target device is offline, back off further (up to 5 minutes)
 			// to avoid hammering the API during long peer WAN outages.
@@ -79,36 +59,26 @@ func recoveryDelayForError(err error, attempt int) time.Duration {
 		}
 	}
 	var controlErr *peer.ControlError
-	if errors.As(err, &controlErr) {
-		switch controlErr.Code {
-		case peer.CodeInternationalConnectDenied:
-			// Cross-border control requires SVIP or a matching network region.
-			// Back off up to 15 minutes so daemons stop hammering signaling
-			// while still recovering automatically if SVIP or routing changes.
-			delays := [...]time.Duration{
-				1 * time.Minute,
-				2 * time.Minute,
-				5 * time.Minute,
-				10 * time.Minute,
-				15 * time.Minute,
-			}
-			idx := min(attempt, len(delays)-1)
-			base := delays[idx]
-			return base + time.Duration(rand.Int64N(int64(15*time.Second)+1))
-		}
+	if errors.As(err, &controlErr) && controlErr.Code == peer.CodeInternationalConnectDenied {
+		return longCooldown(attempt)
 	}
 	return recoveryDelay(attempt)
 }
 
+func longCooldown(attempt int) time.Duration {
+	minutes := [...]time.Duration{1, 2, 5, 10, 15}
+	base := minutes[min(attempt, len(minutes)-1)] * time.Minute
+	return base + time.Duration(rand.Int64N(int64(15*time.Second)+1))
+}
+
 // permanentError marks a failure that a retry cannot fix: bad flags or
 // configuration, or an API answer that says the request itself is wrong.
-// recoverTunnel returns such errors instead of looping on them.
 type permanentError struct{ err error }
 
 func (e *permanentError) Error() string { return e.err.Error() }
 func (e *permanentError) Unwrap() error { return e.err }
 
-// permanent wraps err so recoverTunnel does not retry it.
+// permanent wraps err so the recovery loop does not retry it.
 func permanent(err error) error {
 	if err == nil {
 		return nil
@@ -120,30 +90,11 @@ func permanent(err error) error {
 // business code that only new input or fresh credentials can clear.
 func isPermanentError(err error) bool {
 	var perm *permanentError
-	if errors.As(err, &perm) {
+	if errors.As(err, &perm) || errors.Is(err, peer.ErrQUICUnavailable) {
 		return true
 	}
 	var response *api.ResponseError
 	return errors.As(err, &response) && response.Permanent()
-}
-
-// recoverTunnel keeps transient API/signaling/transport errors from exiting a
-// standalone process. Each attempt owns and closes its previous resources.
-//
-// ctx is cancelled by SIGINT/SIGTERM; run must return promptly once it is
-// done. Permanent errors (see isPermanentError) end the loop and are returned
-// so the process exits non-zero instead of retrying forever.
-func recoverTunnel(run func(ctx context.Context) error) error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	// The first signal cancels ctx, which ends every wait inside run. A second
-	// signal must be able to kill a process stuck in a call that cannot be
-	// cancelled, so restore the default handling once ctx is done.
-	go func() {
-		<-ctx.Done()
-		stop()
-	}()
-	return recoverTunnelContext(ctx, nil, func(ctx context.Context, _ func()) error { return run(ctx) })
 }
 
 func recoverTunnelContext(ctx context.Context, onEvent func(status string, err error), run func(context.Context, func()) error) error {
@@ -193,26 +144,16 @@ func recoverTunnelContext(ctx context.Context, onEvent func(status string, err e
 
 // relayProbeAfter is how long a relay session has to stay ready before the
 // next reconnect probes a direct P2P connection again. It matches the
-// one-minute threshold recoverTunnel uses to call an attempt healthy.
+// one-minute threshold the recovery loop uses to call an attempt healthy.
 var relayProbeAfter = time.Minute
 
-// runWithRelayFallback runs a controller under recoverTunnel. When a P2P
+// runWithRelayFallbackContext runs a controller with retries. When a P2P
 // attempt times out in auto mode, the next attempts require a TURN relay.
 // The fallback is not permanent: once a relay session has stayed ready for
 // relayProbeAfter, the reconnect after it starts from the initial mode again,
 // because the conditions that forced the relay may have changed since.
 //
 // run calls ready when its transport is ready; later calls are ignored.
-func runWithRelayFallback(initial peer.TransportMode, p2pTimeout time.Duration, run func(ctx context.Context, mode peer.TransportMode, ready func()) error) error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	go func() {
-		<-ctx.Done()
-		stop()
-	}()
-	return runWithRelayFallbackContext(ctx, initial, p2pTimeout, nil, run)
-}
-
 func runWithRelayFallbackContext(ctx context.Context, initial peer.TransportMode, p2pTimeout time.Duration, onEvent func(status string, err error), run func(ctx context.Context, mode peer.TransportMode, ready func()) error) error {
 	fallback := &relayFallback{initial: initial, mode: initial, p2pTimeout: p2pTimeout}
 	return recoverTunnelContext(ctx, onEvent, func(ctx context.Context, ready func()) error {
@@ -222,7 +163,7 @@ func runWithRelayFallbackContext(ctx context.Context, initial peer.TransportMode
 				ready()
 			}
 		})
-		// A clean exit, a shutdown or a permanent error ends recoverTunnel, so
+		// A clean exit, a shutdown or a permanent error ends recovery, so
 		// there is no next attempt to choose a mode for.
 		if err == nil || ctx.Err() != nil || isPermanentError(err) {
 			return err

@@ -1,15 +1,32 @@
-# Binaries
+# Binaries and release staging directories
 /uulink
-/uulink.exe
 /uulink-pr527
+/uulink-quic
+/uulink-*-amd64
+/uulink-*-arm64
+/mc-link
 *.exe
 *.dll
 *.so
 *.dylib
 
-# Config with credentials
+# Local profiles, environment and session exports
 config.json
-config.test.local.json
+/config.*.json
+!/config.example.json
+!/config.*.example.json
+config.local.json
+config.*.local.json
+config*.json.bak*
+.uulink-config-*
+.uulink-json-*
+.env
+.env.*
+!.env.example
+!.env.*.example
+/room.json
+/share.json
+*.room
 
 # Reverse-engineering workspace (debug scripts, captures, findings)
 /workspace/
@@ -35,12 +52,17 @@ Thumbs.db
 /dist/
 /web/dist/
 /web/node_modules/
+/web/coverage/
+/web/*.tsbuildinfo
 *.zip
 *.tar.gz
 
 # Logs and dumps
 *.log
 *.jsonl
+*.pprof
+*.pcap
+*.pcapng
 
 # Go
 *.test

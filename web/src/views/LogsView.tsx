@@ -1,13 +1,8 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
-import { Copy, Download, Pause, Play, Search, Trash2, X } from 'lucide-react';
-import type { LogEntry } from '@/types/uulink';
-import { copyToClipboard, formatTimeClock } from '@/lib/format';
-import {
-  UUButton,
-  UUInput,
-  UUSegmented,
-  toast,
-} from '@/components/ui/Primitives';
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Copy, Download, Pause, Play, Search, Trash2, X } from "lucide-react";
+import type { LogEntry } from "@/types/uulink";
+import { copyToClipboard, formatTimeClock } from "@/lib/format";
+import { UUButton, UUInput, UUSegmented, toast } from "@/components/ui/Primitives";
 
 interface LogsViewProps {
   logs: LogEntry[];
@@ -51,8 +46,8 @@ export function LogsView({
   onConsumeInitialKeyword,
   onClearLogs,
 }: LogsViewProps) {
-  const [level, setLevel] = useState<'ALL' | 'DEBUG' | 'INFO' | 'WARN' | 'ERROR'>('ALL');
-  const [keyword, setKeyword] = useState('');
+  const [level, setLevel] = useState<"ALL" | "DEBUG" | "INFO" | "WARN" | "ERROR">("ALL");
+  const [keyword, setKeyword] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
   const bodyRef = useRef<HTMLDivElement | null>(null);
 
@@ -76,11 +71,10 @@ export function LogsView({
   const filtered = useMemo(() => {
     const query = keyword.trim().toLowerCase();
     return logs.filter((entry) => {
-      if (level !== 'ALL' && entry.level !== level) return false;
+      if (level !== "ALL" && entry.level !== level) return false;
       if (!query) return true;
       return (
-        entry.message.toLowerCase().includes(query) ||
-        entry.level.toLowerCase().includes(query)
+        entry.message.toLowerCase().includes(query) || entry.level.toLowerCase().includes(query)
       );
     });
   }, [logs, level, keyword]);
@@ -92,9 +86,7 @@ export function LogsView({
   }, [filtered.length, autoScroll]);
 
   const serializeLogs = () =>
-    filtered
-      .map((entry) => `${entry.timestamp} [${entry.level}] ${entry.message}`)
-      .join('\n');
+    filtered.map((entry) => `${entry.timestamp} [${entry.level}] ${entry.message}`).join("\n");
 
   const handleCopyAll = async () => {
     if (await copyToClipboard(serializeLogs())) {
@@ -103,11 +95,11 @@ export function LogsView({
   };
 
   const handleDownload = () => {
-    const blob = new Blob([serializeLogs()], { type: 'text/plain;charset=utf-8' });
+    const blob = new Blob([serializeLogs()], { type: "text/plain;charset=utf-8" });
     const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
+    const anchor = document.createElement("a");
     anchor.href = url;
-    anchor.download = `uulink-logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.log`;
+    anchor.download = `uulink-logs-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.log`;
     anchor.click();
     URL.revokeObjectURL(url);
     toast.success({ title: `已导出 ${filtered.length} 条日志` });
@@ -118,13 +110,13 @@ export function LogsView({
       <header className="page-head">
         <div className="page-head-copy">
           <h1 className="page-title">实时日志</h1>
-          <p className="page-sub">
-            ICE 候选、信令、端口转发与安全策略的实时事件终端。
-          </p>
+          <p className="page-sub">ICE 候选、信令、端口转发与安全策略的实时事件终端。</p>
         </div>
-        <span className={`uu-status-tag ${connected ? 'uu-status-tag--success' : 'uu-status-tag--warning'}`}>
-          <span className={`state-dot ${connected ? 'is-live' : 'is-warning'}`} />
-          {connected ? 'SSE 实时流已连接' : '演示日志'}
+        <span
+          className={`uu-status-tag ${connected ? "uu-status-tag--success" : "uu-status-tag--warning"}`}
+        >
+          <span className={`state-dot ${connected ? "is-live" : "is-warning"}`} />
+          {connected ? "SSE 实时流已连接" : "演示日志"}
         </span>
       </header>
 
@@ -134,11 +126,11 @@ export function LogsView({
             value={level}
             onValueChange={setLevel}
             options={[
-              { value: 'ALL', label: `全部 ${logs.length}` },
-              { value: 'INFO', label: `INFO ${levelCounts.INFO}` },
-              { value: 'WARN', label: `WARN ${levelCounts.WARN}` },
-              { value: 'ERROR', label: `ERROR ${levelCounts.ERROR}` },
-              { value: 'DEBUG', label: `DEBUG ${levelCounts.DEBUG}` },
+              { value: "ALL", label: `全部 ${logs.length}` },
+              { value: "INFO", label: `INFO ${levelCounts.INFO}` },
+              { value: "WARN", label: `WARN ${levelCounts.WARN}` },
+              { value: "ERROR", label: `ERROR ${levelCounts.ERROR}` },
+              { value: "DEBUG", label: `DEBUG ${levelCounts.DEBUG}` },
             ]}
           />
           <div className="search-field">
@@ -151,7 +143,7 @@ export function LogsView({
             />
           </div>
           {keyword && (
-            <UUButton variant="ghost" size="sm" onClick={() => setKeyword('')}>
+            <UUButton variant="ghost" size="sm" onClick={() => setKeyword("")}>
               <X className="w-3.5 h-3.5" />
               清除过滤
             </UUButton>
@@ -160,12 +152,12 @@ export function LogsView({
 
         <div className="toolbar-group">
           <UUButton
-            variant={autoScroll ? 'outline' : 'secondary'}
+            variant={autoScroll ? "outline" : "secondary"}
             size="sm"
             onClick={() => setAutoScroll((value) => !value)}
           >
             {autoScroll ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-            {autoScroll ? '暂停滚动' : '自动滚动'}
+            {autoScroll ? "暂停滚动" : "自动滚动"}
           </UUButton>
           <UUButton variant="secondary" size="sm" onClick={() => void handleCopyAll()}>
             <Copy className="w-3.5 h-3.5" />

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/wsyzxjn/uulink/pkg/api"
 	"github.com/wsyzxjn/uulink/pkg/auth"
 	"github.com/wsyzxjn/uulink/pkg/logging"
 	"github.com/wsyzxjn/uulink/pkg/peer"
@@ -138,6 +139,30 @@ func loadConfig(g *globalOptions, init bool) (*auth.Config, error) {
 		return nil, fmt.Errorf("load config: %w", err)
 	}
 	return cfg, nil
+}
+
+var configFileMu sync.Mutex
+
+func updateTunnelConfig(path string, update func(*auth.Config)) error {
+	if path == "" {
+		return nil
+	}
+	configFileMu.Lock()
+	defer configFileMu.Unlock()
+	saved, err := auth.LoadConfigFile(path)
+	if err != nil {
+		return err
+	}
+	update(saved)
+	return auth.SaveConfigFile(path, saved)
+}
+
+func saveUnboundIdentity(path string, identity *api.DeviceIdentity) error {
+	return updateTunnelConfig(path, func(saved *auth.Config) {
+		saved.UnboundClientID = identity.ClientID
+		saved.UnboundDeviceID = identity.DeviceID
+		saved.UnboundPlatform = identity.Platform
+	})
 }
 
 // pushQueue runs the API work triggered by bmsg_push events on one goroutine,

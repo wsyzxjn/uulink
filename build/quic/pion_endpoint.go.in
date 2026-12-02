@@ -1,0 +1,18 @@
+package webrtc
+
+import (
+	"net"
+
+	"github.com/pion/webrtc/v4/internal/mux"
+)
+
+func (t *ICETransport) OpenQUICEndpoint() (net.Conn, error) {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+	if t.mux == nil || t.State() == ICETransportStateClosed {
+		return nil, net.ErrClosed
+	}
+	return t.mux.NewEndpoint(func(packet []byte) bool {
+		return mux.MatchRange(64, 127, packet) || mux.MatchRange(192, 255, packet)
+	}), nil
+}

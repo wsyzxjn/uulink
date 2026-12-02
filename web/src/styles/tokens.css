@@ -80,6 +80,8 @@ body,
 html {
   background: var(--uu-bg);
   scroll-behavior: smooth;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
 }
 
 body {

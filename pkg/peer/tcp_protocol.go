@@ -1,0 +1,62 @@
+package peer
+
+import (
+	"context"
+	"errors"
+	"strings"
+
+	"github.com/pion/datachannel"
+	"github.com/pion/webrtc/v4"
+)
+
+const quicAttribute = "a=x-uulink-tcp:quic/1"
+
+var ErrQUICUnavailable = errors.New("network.enable_quic requires a QUIC build (python3 build/quic/go.py build -o uulink ./cmd/uulink)")
+
+func ValidateTCPProtocol(enableQUIC, official bool) error {
+	if enableQUIC && !official && !quicAvailable {
+		return ErrQUICUnavailable
+	}
+	return nil
+}
+
+type quicTCP interface {
+	openTCP(context.Context) (datachannel.ReadWriteCloserDeadliner, error)
+	serveTCP(func(datachannel.ReadWriteCloserDeadliner)) error
+	stats() QUICStats
+	close()
+}
+
+type QUICStats struct {
+	BytesSent     uint64  `json:"bytes_sent"`
+	BytesReceived uint64  `json:"bytes_received"`
+	PacketsLost   uint64  `json:"packets_lost"`
+	SmoothedRTTMs float64 `json:"smoothed_rtt_ms"`
+}
+
+func supportsQUIC(desc *webrtc.SessionDescription) bool {
+	if desc == nil {
+		return false
+	}
+	session, _, _ := strings.Cut(desc.SDP, "\nm=")
+	for line := range strings.SplitSeq(session, "\n") {
+		if strings.TrimSuffix(line, "\r") == quicAttribute {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Peer) wireSDP(sdp string, remote *webrtc.SessionDescription) string {
+	if p.quicCert == nil || (remote != nil && !supportsQUIC(remote)) {
+		return sdp
+	}
+	return strings.Replace(sdp, "\r\nm=", "\r\n"+quicAttribute+"\r\nm=", 1)
+}
+
+func (p *Peer) newPeerConnection(cfg webrtc.Configuration) (*webrtc.PeerConnection, error) {
+	if cert := p.quicCert; cert != nil {
+		cfg.Certificates = []webrtc.Certificate{webrtc.CertificateFromX509(cert.PrivateKey, cert.Leaf)}
+	}
+	return newWebRTCAPI(p.network).NewPeerConnection(cfg)
+}

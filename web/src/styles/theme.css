@@ -424,7 +424,6 @@
 }
 
 .page-sub {
-  max-width: 64ch;
   margin: 6px 0 0;
   color: var(--uu-text-secondary);
   font-size: 14px;
@@ -1058,38 +1057,8 @@
   padding-left: 34px;
 }
 
-.device-table-head,
-.device-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1.55fr) minmax(130px, 0.55fr) minmax(150px, 0.7fr) auto;
-  align-items: center;
-  gap: 16px;
-  padding: 0 20px;
-}
-
-.device-table-head {
-  padding-top: 10px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--uu-border);
-  background: var(--uu-surface-inset);
-  color: var(--uu-text-muted);
-  font-size: 13px;
-  font-weight: 500;
-}
-
-.device-row {
-  padding-top: 14px;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--uu-border);
-  transition: background-color 140ms ease;
-}
-
-.device-row:last-child {
-  border-bottom: 0;
-}
-
-.device-row:hover {
-  background: var(--uu-surface-hover);
+.device-list {
+  container: device-list / inline-size;
 }
 
 .device-main {
@@ -1118,6 +1087,7 @@
 
 .device-copy {
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .device-name {
@@ -1150,6 +1120,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   width: 22px;
   height: 22px;
   padding: 0;
@@ -1200,6 +1171,56 @@
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
+}
+
+@container device-list (max-width: 46rem) {
+  .device-table,
+  .device-table tbody {
+    display: block;
+  }
+
+  .device-table thead {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .device-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 14px;
+    padding: 14px 16px;
+  }
+
+  .device-row + .device-row {
+    border-block-start: 1px solid var(--uu-border);
+  }
+
+  .device-table .device-row > td {
+    min-inline-size: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .device-row > :first-child,
+  .device-row > :last-child {
+    flex-basis: 100%;
+  }
+
+  .device-platform,
+  .device-status-col {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: 4px 8px;
+  }
+
+  .device-actions {
+    flex-wrap: wrap;
+  }
 }
 
 /* ==========================================================================
@@ -1409,6 +1430,10 @@
   flex: 1;
 }
 
+.input-with-action > .uu-button[data-slot="button"] {
+  height: auto;
+}
+
 .switch-row {
   display: flex;
   align-items: flex-start;
@@ -1418,8 +1443,8 @@
   border-top: 1px solid var(--uu-border);
 }
 
-.switch-row:first-of-type {
-  margin-top: 16px;
+.workbench-card > .switch-row {
+  margin-block-start: 16px;
 }
 
 .switch-copy {
@@ -1804,7 +1829,7 @@
   }
 
   .workbench {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .form-grid-3 {
@@ -1820,6 +1845,10 @@
 
   .uu-main {
     padding: 20px 18px 80px;
+  }
+
+  .uu-demo-inner {
+    padding-inline: 18px;
   }
 
   .uu-live-state {
@@ -1871,27 +1900,6 @@
     border-top: 1px solid var(--uu-border);
   }
 
-  .device-table-head {
-    display: none;
-  }
-
-  .device-row {
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 10px 14px;
-  }
-
-  .device-platform,
-  .device-status-col {
-    grid-column: 1;
-    padding-left: 48px;
-  }
-
-  .device-actions {
-    grid-row: 1 / span 2;
-    grid-column: 2;
-    align-self: center;
-  }
-
   .account-row {
     flex-direction: column;
     align-items: flex-start;
@@ -1908,6 +1916,40 @@
 }
 
 @media (max-width: 640px) {
+  .uu-demo-inner {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr);
+    gap: 8px 10px;
+  }
+
+  .uu-demo-inner > .state-dot {
+    align-self: start;
+    margin-block-start: 0.5em;
+  }
+
+  .uu-demo-copy {
+    grid-column: 2 / -1;
+    overflow-wrap: anywhere;
+  }
+
+  .uu-demo-copy + button {
+    grid-column: 2;
+  }
+
+  .uu-demo-inner > button {
+    justify-self: start;
+  }
+
+  .log-toolbar .toolbar-group,
+  .log-toolbar .uu-segmented {
+    max-inline-size: 100%;
+    flex-wrap: wrap;
+  }
+
+  .log-toolbar .uu-segmented-item {
+    padding-inline: 6px;
+  }
+
   .preset-grid {
     grid-template-columns: 1fr;
   }

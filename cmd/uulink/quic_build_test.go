@@ -1,0 +1,37 @@
+//go:build !uulink_quic
+
+package main
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+
+	"github.com/wsyzxjn/uulink/pkg/auth"
+	"github.com/wsyzxjn/uulink/pkg/peer"
+	"github.com/wsyzxjn/uulink/pkg/settings"
+)
+
+func TestUnsupportedQUICStopsBeforeTunnelStartup(t *testing.T) {
+	cfg := &auth.Config{ClientID: "test-client", Network: settings.Network{EnableQUIC: true}}
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := auth.SaveConfigFile(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	run := func(context.Context, func(string, error), func(string, string)) error {
+		t.Fatal("entered tunnel startup on a build without QUIC")
+		return nil
+	}
+	err := runWithControlAPI(&globalOptions{configPath: path}, cfg, managedTunnel{}, run)
+	if !errors.Is(err, peer.ErrQUICUnavailable) || !isPermanentError(err) {
+		t.Fatalf("CLI must stop without retry: %v", err)
+	}
+	server := &dashboardServer{configPath: path}
+	if _, err := server.startTunnel(startTunnelRequest{Kind: "share_serve"}); !errors.Is(err, peer.ErrQUICUnavailable) || len(server.tunnels) != 0 {
+		t.Fatalf("API must reject before scheduling a room: %v", err)
+	}
+	if err := peer.ValidateTCPProtocol(true, true); err != nil {
+		t.Fatalf("official SCTP mapping should still be available: %v", err)
+	}
+}

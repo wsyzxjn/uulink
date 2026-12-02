@@ -1,15 +1,8 @@
-import { useEffect, useState } from 'react';
-import QRCode from 'qrcode';
-import {
-  CheckCircle2,
-  ExternalLink,
-  Loader2,
-  QrCode,
-  RefreshCw,
-  Smartphone,
-} from 'lucide-react';
-import type { ApiClient } from '@/lib/api';
-import type { QRLoginStatus } from '@/types/uulink';
+import { useEffect, useState } from "react";
+import QRCode from "qrcode";
+import { CheckCircle2, ExternalLink, Loader2, QrCode, RefreshCw, Smartphone } from "lucide-react";
+import type { ApiClient } from "@/lib/api";
+import type { QRLoginStatus } from "@/types/uulink";
 import {
   UUButton,
   UUDialog,
@@ -17,7 +10,7 @@ import {
   UUTabs,
   UUTabsPanel,
   toast,
-} from '@/components/ui/Primitives';
+} from "@/components/ui/Primitives";
 
 interface LoginDialogProps {
   open: boolean;
@@ -27,38 +20,32 @@ interface LoginDialogProps {
   onSuccess: () => void;
 }
 
-export function LoginDialog({
-  open,
-  onOpenChange,
-  demoMode,
-  client,
-  onSuccess,
-}: LoginDialogProps) {
-  const [method, setMethod] = useState<'qr' | 'sms'>('qr');
-  const [qrState, setQrState] = useState<QRLoginStatus>({ active: false, status: 'idle' });
-  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+export function LoginDialog({ open, onOpenChange, demoMode, client, onSuccess }: LoginDialogProps) {
+  const [method, setMethod] = useState<"qr" | "sms">("qr");
+  const [qrState, setQrState] = useState<QRLoginStatus>({ active: false, status: "idle" });
+  const [qrDataUrl, setQrDataUrl] = useState<string>("");
   const [qrLoading, setQrLoading] = useState(false);
 
-  const [countryCode, setCountryCode] = useState('+86');
-  const [mobile, setMobile] = useState('');
-  const [smsCode, setSmsCode] = useState('');
+  const [countryCode, setCountryCode] = useState("+86");
+  const [mobile, setMobile] = useState("");
+  const [smsCode, setSmsCode] = useState("");
   const [countdown, setCountdown] = useState(0);
   const [smsSending, setSmsSending] = useState(false);
   const [smsSubmitting, setSmsSubmitting] = useState(false);
 
   const startQR = async () => {
     setQrLoading(true);
-    setQrDataUrl('');
+    setQrDataUrl("");
     try {
       if (demoMode) {
-        const fakeUrl = 'https://uuyc.163.com/login/demo?token=uulink-preview';
+        const fakeUrl = "https://uuyc.163.com/login/demo?token=uulink-preview";
         const svgUrl = await QRCode.toDataURL(fakeUrl, {
           width: 220,
           margin: 2,
-          color: { dark: '#0B1324', light: '#FFFFFF' },
+          color: { dark: "#0B1324", light: "#FFFFFF" },
         });
         setQrDataUrl(svgUrl);
-        setQrState({ active: true, status: 'pending', qrcode_url: fakeUrl });
+        setQrState({ active: true, status: "pending", qrcode_url: fakeUrl });
         return;
       }
       const res = await client.startQRLogin();
@@ -67,13 +54,13 @@ export function LoginDialog({
         const url = await QRCode.toDataURL(res.qrcode_url, {
           width: 220,
           margin: 2,
-          color: { dark: '#0B1324', light: '#FFFFFF' },
+          color: { dark: "#0B1324", light: "#FFFFFF" },
         });
         setQrDataUrl(url);
       }
     } catch (err) {
       toast.error({
-        title: '获取登录二维码失败',
+        title: "获取登录二维码失败",
         description: err instanceof Error ? err.message : String(err),
       });
     } finally {
@@ -86,25 +73,27 @@ export function LoginDialog({
       if (!demoMode && qrState.active) {
         void client.cancelQRLogin().catch(() => {});
       }
-      setQrState({ active: false, status: 'idle' });
-      setQrDataUrl('');
+      setQrState({ active: false, status: "idle" });
+      setQrDataUrl("");
       return;
     }
-    if (method === 'qr') {
+    if (method === "qr") {
       void startQR();
     }
   }, [open, method]);
 
   useEffect(() => {
-    if (!open || demoMode || method !== 'qr' || !qrState.active) return;
+    if (!open || demoMode || method !== "qr" || !qrState.active) return;
     const timer = window.setInterval(async () => {
       try {
         const status = await client.getQRStatus();
         setQrState(status);
-        if (status.status === 'confirmed') {
+        if (status.status === "confirmed") {
           toast.success({
-            title: '扫码登录成功',
-            description: status.nickname ? `欢迎回来，${status.nickname}` : '账号凭证已写入 config.json',
+            title: "扫码登录成功",
+            description: status.nickname
+              ? `欢迎回来，${status.nickname}`
+              : "账号凭证已写入 config.json",
           });
           onSuccess();
           onOpenChange(false);
@@ -124,22 +113,25 @@ export function LoginDialog({
 
   const handleSendSMS = async () => {
     if (!mobile.trim()) {
-      toast.error({ title: '请输入手机号码' });
+      toast.error({ title: "请输入手机号码" });
       return;
     }
     setSmsSending(true);
     try {
       if (demoMode) {
         setCountdown(60);
-        toast.success({ title: '演示模式：验证码已发送', description: '可输入任意 6 位数字体验登录流程' });
+        toast.success({
+          title: "演示模式：验证码已发送",
+          description: "可输入任意 6 位数字体验登录流程",
+        });
         return;
       }
       await client.sendSMSCode(countryCode, mobile.trim());
       setCountdown(60);
-      toast.success({ title: '验证码已发送', description: `已发送至 ${countryCode} ${mobile}` });
+      toast.success({ title: "验证码已发送", description: `已发送至 ${countryCode} ${mobile}` });
     } catch (err) {
       toast.error({
-        title: '发送验证码失败',
+        title: "发送验证码失败",
         description: err instanceof Error ? err.message : String(err),
       });
     } finally {
@@ -149,27 +141,30 @@ export function LoginDialog({
 
   const handleSMSLogin = async () => {
     if (!mobile.trim() || !smsCode.trim()) {
-      toast.error({ title: '请填写手机号与验证码' });
+      toast.error({ title: "请填写手机号与验证码" });
       return;
     }
     setSmsSubmitting(true);
     try {
       if (demoMode) {
-        toast.success({ title: '演示模式登录成功', description: '启动 uulink dashboard 可使用真实账号' });
+        toast.success({
+          title: "演示模式登录成功",
+          description: "启动 uulink dashboard 可使用真实账号",
+        });
         onSuccess();
         onOpenChange(false);
         return;
       }
       const res = await client.loginSMS(countryCode, mobile.trim(), smsCode.trim());
       toast.success({
-        title: '短信登录成功',
-        description: res.nickname ? `已登录账号：${res.nickname}` : '凭证已写入 config.json',
+        title: "短信登录成功",
+        description: res.nickname ? `已登录账号：${res.nickname}` : "凭证已写入 config.json",
       });
       onSuccess();
       onOpenChange(false);
     } catch (err) {
       toast.error({
-        title: '登录失败',
+        title: "登录失败",
         description: err instanceof Error ? err.message : String(err),
       });
     } finally {
@@ -188,8 +183,8 @@ export function LoginDialog({
         value={method}
         onValueChange={setMethod}
         tabs={[
-          { value: 'qr', label: 'UU 远程扫码登录', icon: <QrCode className="w-3.5 h-3.5" /> },
-          { value: 'sms', label: '手机验证码登录', icon: <Smartphone className="w-3.5 h-3.5" /> },
+          { value: "qr", label: "UU 远程扫码登录", icon: <QrCode className="w-3.5 h-3.5" /> },
+          { value: "sms", label: "手机验证码登录", icon: <Smartphone className="w-3.5 h-3.5" /> },
         ]}
       >
         <UUTabsPanel value="qr">
@@ -205,19 +200,19 @@ export function LoginDialog({
                   src={qrDataUrl}
                   alt="UU Remote Login QR Code"
                   className={`w-full h-full rounded-[6px] ${
-                    qrState.status === 'expired' || qrState.status === 'error'
-                      ? 'opacity-25 blur-[2px]'
-                      : ''
+                    qrState.status === "expired" || qrState.status === "error"
+                      ? "opacity-25 blur-[2px]"
+                      : ""
                   }`}
                 />
               ) : (
                 <span className="text-[13px] text-[#64748b]">二维码未就绪</span>
               )}
 
-              {(qrState.status === 'expired' || qrState.status === 'error') && (
+              {(qrState.status === "expired" || qrState.status === "error") && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 rounded-[12px] bg-[#0b111c]/80 p-4 text-center">
                   <span className="text-[13px] text-white font-medium">
-                    {qrState.error || '二维码已失效'}
+                    {qrState.error || "二维码已失效"}
                   </span>
                   <UUButton variant="primary" size="sm" onClick={startQR}>
                     <RefreshCw className="w-3.5 h-3.5" />
@@ -226,7 +221,7 @@ export function LoginDialog({
                 </div>
               )}
 
-              {qrState.status === 'scanned' && (
+              {qrState.status === "scanned" && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 rounded-[12px] bg-[#0b111c]/85 p-4 text-center">
                   <CheckCircle2 className="w-9 h-9 text-[#34d399]" />
                   <span className="text-[14px] font-semibold text-white">已扫描</span>
@@ -241,20 +236,20 @@ export function LoginDialog({
               <p className="m-0 inline-flex items-center gap-2 text-[13px] text-[var(--uu-text-secondary)]">
                 <span
                   className={`state-dot ${
-                    qrState.status === 'scanned'
-                      ? 'is-live'
-                      : qrState.status === 'expired' || qrState.status === 'error'
-                        ? 'state-error'
-                        : 'is-warning'
+                    qrState.status === "scanned"
+                      ? "is-live"
+                      : qrState.status === "expired" || qrState.status === "error"
+                        ? "state-error"
+                        : "is-warning"
                   }`}
                 />
-                {qrState.status === 'scanned'
-                  ? '等待手机端确认授权'
-                  : qrState.status === 'expired'
-                    ? '二维码已过期'
-                    : qrState.status === 'error'
-                      ? '登录发生错误'
-                      : '打开手机 UU 远程 App 扫一扫'}
+                {qrState.status === "scanned"
+                  ? "等待手机端确认授权"
+                  : qrState.status === "expired"
+                    ? "二维码已过期"
+                    : qrState.status === "error"
+                      ? "登录发生错误"
+                      : "打开手机 UU 远程 App 扫一扫"}
               </p>
 
               <div className="flex items-center gap-2 mt-1">
@@ -320,7 +315,7 @@ export function LoginDialog({
                   onClick={handleSendSMS}
                   className="shrink-0 min-w-[110px]"
                 >
-                  {countdown > 0 ? `${countdown}s 后重发` : '获取验证码'}
+                  {countdown > 0 ? `${countdown}s 后重发` : "获取验证码"}
                 </UUButton>
               </div>
             </div>

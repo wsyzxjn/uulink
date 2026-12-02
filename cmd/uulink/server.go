@@ -16,7 +16,7 @@ import (
 	"github.com/wsyzxjn/uulink/pkg/tunnel"
 )
 
-func doServe(ctx context.Context, client *api.Client, cfg *auth.Config, rules []tunnel.Rule, configPath, roomFile string, policy tunnel.SecurityPolicy, targetSessions int, onReady func()) error {
+func doServe(ctx context.Context, client *api.Client, cfg *auth.Config, rules []tunnel.Rule, configPath, roomFile string, policy tunnel.SecurityPolicy, targetSessions int, official bool, onReady func()) error {
 	hostname, err := cfg.EffectiveHostname()
 	if err != nil {
 		return fmt.Errorf("resolve hostname: %w", err)
@@ -25,13 +25,18 @@ func doServe(ctx context.Context, client *api.Client, cfg *auth.Config, rules []
 		return err
 	}
 	logging.Debugf("registering controlled device %q", hostname)
-	if _, err := client.InitDeviceContext(ctx, hostname); err != nil {
+	previousClientID := cfg.ClientID
+	identity, err := client.InitDeviceContext(ctx, hostname)
+	if err != nil {
 		return fmt.Errorf("register controlled device: %w", err)
 	}
-	if configPath != "" {
-		if err := auth.SaveConfigFile(configPath, cfg); err != nil {
-			return fmt.Errorf("save registered identity: %w", err)
+	if err := updateTunnelConfig(configPath, func(saved *auth.Config) {
+		if saved.ClientID == previousClientID && saved.UserID == cfg.UserID && saved.Identity().Platform == identity.Platform {
+			saved.ClientID = identity.ClientID
+			saved.DeviceID = identity.DeviceID
 		}
+	}); err != nil {
+		return fmt.Errorf("save registered identity: %w", err)
 	}
 	if _, err := client.SetDeviceControllableContext(ctx, true); err != nil {
 		return fmt.Errorf("enable controlled device: %w", err)
@@ -42,7 +47,11 @@ func doServe(ctx context.Context, client *api.Client, cfg *auth.Config, rules []
 	if err != nil {
 		return fmt.Errorf("create room: %w", err)
 	}
-	return serveRoom(ctx, client, cfg, rules, room, roomFile, nil, guestShareOptions{}, policy, targetSessions, onReady)
+	var channels *peer.OfficialChannels
+	if official {
+		channels = peer.NewOfficialChannels(time.Duration(cfg.Network.TransportTimeoutSeconds) * time.Second)
+	}
+	return serveRoom(ctx, client, cfg, rules, room, roomFile, nil, guestShareOptions{}, policy, targetSessions, channels, onReady)
 }
 
 type guestShareOptions struct {
@@ -68,7 +77,7 @@ func doGuestServe(ctx context.Context, client *api.Client, cfg *auth.Config, rul
 	if err != nil {
 		return fmt.Errorf("create guest room: %w", err)
 	}
-	return serveRoom(ctx, client, cfg, rules, room, roomFile, session, shareOptions, policy, targetSessions, onReady)
+	return serveRoom(ctx, client, cfg, rules, room, roomFile, session, shareOptions, policy, targetSessions, nil, onReady)
 }
 
 func doUnboundGuestServe(ctx context.Context, client *api.Client, cfg *auth.Config, rules []tunnel.Rule, roomFile string, shareOptions guestShareOptions, policy tunnel.SecurityPolicy, targetSessions int, onReady func()) error {
@@ -80,15 +89,8 @@ func doUnboundGuestServe(ctx context.Context, client *api.Client, cfg *auth.Conf
 	if err != nil {
 		return fmt.Errorf("create unbound guest: %w", err)
 	}
-	cfg.ClientID = identity.ClientID
-	cfg.DeviceID = identity.DeviceID
-	cfg.Platform = identity.Platform
-	// CreateUnboundGuest recorded the identity in cfg.UnboundClientID and
-	// cfg.UnboundDeviceID; persist it so the assistance ID survives restarts.
-	if shareOptions.ConfigPath != "" {
-		if err := auth.SaveConfigFile(shareOptions.ConfigPath, cfg); err != nil {
-			return fmt.Errorf("save unbound device identity: %w", err)
-		}
+	if err := saveUnboundIdentity(shareOptions.ConfigPath, identity); err != nil {
+		return fmt.Errorf("save unbound device identity: %w", err)
 	}
 	logging.Debugf("unbound guest identity ready")
 
@@ -96,10 +98,10 @@ func doUnboundGuestServe(ctx context.Context, client *api.Client, cfg *auth.Conf
 	if err != nil {
 		return fmt.Errorf("create guest room: %w", err)
 	}
-	return serveRoom(ctx, client, cfg, rules, room, roomFile, session, shareOptions, policy, targetSessions, onReady)
+	return serveRoom(ctx, client, cfg, rules, room, roomFile, session, shareOptions, policy, targetSessions, nil, onReady)
 }
 
-func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules []tunnel.Rule, room *api.RoomConnectionInfo, roomFile string, guestSession *api.GuestSession, shareOptions guestShareOptions, policy tunnel.SecurityPolicy, targetSessions int, onReady func()) error {
+func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules []tunnel.Rule, room *api.RoomConnectionInfo, roomFile string, guestSession *api.GuestSession, shareOptions guestShareOptions, policy tunnel.SecurityPolicy, targetSessions int, official *peer.OfficialChannels, onReady func()) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -255,13 +257,18 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 			shareOptions.OnShareReady(current.ConnectID, current.ConnectCode)
 		}
 		if shareOptions.ConfigPath != "" && (cfg.ShareID != current.ConnectID || cfg.CustomCode != shareOptions.CustomCode) {
-			// Remember the share so the same ID and custom code are reused
-			// next time this server starts.
-			cfg.ShareID = current.ConnectID
-			cfg.CustomCode = shareOptions.CustomCode
-			if err := auth.SaveConfigFile(shareOptions.ConfigPath, cfg); err != nil {
+			if err := updateTunnelConfig(shareOptions.ConfigPath, func(saved *auth.Config) {
+				if saved.ShareID == cfg.ShareID {
+					saved.ShareID = current.ConnectID
+				}
+				if saved.CustomCode == cfg.CustomCode {
+					saved.CustomCode = shareOptions.CustomCode
+				}
+			}); err != nil {
 				return fmt.Errorf("save share identity: %w", err)
 			}
+			cfg.ShareID = current.ConnectID
+			cfg.CustomCode = shareOptions.CustomCode
 		}
 		if shareOptions.PublishURL != "" {
 			if err := publishShareInfo(ctx, shareOptions.PublishURL, shareOptions.PublishSecret, &current, rules); err != nil {
@@ -271,6 +278,7 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 	}
 
 	p, err := peer.NewControlled(&peer.Config{
+		Official:    official,
 		VersionName: cfg.Identity().VersionName,
 		Platform:    cfg.Identity().Platform,
 		Network:     cfg.Network,
@@ -296,8 +304,12 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 
 	expandSet := newSessionSet(ctx)
 	defer expandSet.closeAll()
-	serveExpand := serveExpandRequests(p, targetSessions-1, newExpansionMinter(cfg, tun, pool, expandSet, shareOptions, policy))
-	p.OnControlMessage(serveExpand)
+	if official != nil {
+		official.OnFrame(tun.UseOfficialMapping(official.SendFrame, false))
+	} else {
+		serveExpand := serveExpandRequests(p, targetSessions-1, newExpansionMinter(cfg, tun, pool, expandSet, shareOptions, policy))
+		p.OnControlMessage(serveExpand)
+	}
 	runErr := make(chan error, 1)
 	monitorPrimary(expandSet.ctx, p, runErr)
 	ready := make(chan struct{})

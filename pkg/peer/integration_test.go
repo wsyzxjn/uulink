@@ -4,6 +4,7 @@ package peer
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/pion/stun/v3"
+	"github.com/pion/webrtc/v4"
 	"github.com/wsyzxjn/uulink/pkg/proto/gvpb"
 	"github.com/wsyzxjn/uulink/pkg/settings"
 	"github.com/wsyzxjn/uulink/pkg/signaling"
@@ -248,6 +250,48 @@ func otherRole(role string) string {
 }
 
 func TestControllerAndControlledPeersCarrySymmetricTunnel(t *testing.T) {
+	testSymmetricTunnel(t, false, false, false)
+}
+
+func TestOfficialPortMappingCarriesSymmetricTunnel(t *testing.T) {
+	testSymmetricTunnel(t, true, false, false)
+}
+
+func TestOfficialFileReceivesLargeMappingMessage(t *testing.T) {
+	timeout := 5 * time.Second
+	sender, receiver := localPeerPair(t, settings.Defaults())
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	channels := NewOfficialChannels(timeout)
+	received := make(chan []byte, 1)
+	channels.OnFrame(func(raw []byte) { received <- bytes.Clone(raw) })
+	receiver.pc.OnDataChannel(func(dc *webrtc.DataChannel) { channels.attach(receiver, dc, false) })
+	file, err := sender.openChannel(ctx, officialFile, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	message := gvpb.Message{PortMappingFrame: &gvpb.PortMappingFrame{
+		SessionID: "1", RuleID: "42", StreamID: "1", Type: gvpb.TypeData, Payload: make([]byte, 64<<10),
+	}}
+	raw, err := message.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteDataChannel(raw, true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-received:
+		if !bytes.Equal(got, raw) {
+			t.Fatalf("FILE message changed: got %d bytes, want %d", len(got), len(raw))
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out receiving the 64 KiB mapping payload and its protobuf envelope")
+	}
+}
+
+func testSymmetricTunnel(t *testing.T, official, controllerQUIC, controlledQUIC bool) {
 	targetLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen target: %v", err)
@@ -322,9 +366,15 @@ func TestControllerAndControlledPeersCarrySymmetricTunnel(t *testing.T) {
 	}
 	defer controlledSignal.Close()
 
+	var servingChannels, joiningChannels *OfficialChannels
+	if official {
+		servingChannels = NewOfficialChannels(5 * time.Second)
+		joiningChannels = NewOfficialChannels(5 * time.Second)
+	}
 	controlled, err := NewControlled(&Config{
-		Signal:  controlledSignal,
-		Network: settings.Network{},
+		Official: servingChannels,
+		Signal:   controlledSignal,
+		Network:  settings.Network{EnableQUIC: controlledQUIC},
 	})
 	if err != nil {
 		t.Fatalf("new controlled: %v", err)
@@ -338,9 +388,10 @@ func TestControllerAndControlledPeersCarrySymmetricTunnel(t *testing.T) {
 	}
 
 	controller, err := NewController(&Config{
+		Official:    joiningChannels,
 		Signal:      controllerSignal,
 		VersionName: "5.2.1",
-		Network:     settings.Network{},
+		Network:     settings.Network{EnableQUIC: controllerQUIC},
 		DeviceID:    "controller-device",
 	})
 	if err != nil {
@@ -374,17 +425,21 @@ func TestControllerAndControlledPeersCarrySymmetricTunnel(t *testing.T) {
 		t.Fatal("timeout waiting for controlled control channel")
 	}
 
-	makeTunnel := func(id string, p *Peer) *tunnel.Tunnel {
+	const ruleID = "3001"
+	makeTunnel := func(p *Peer, controlling bool) *tunnel.Tunnel {
 		t.Helper()
-		tun, err := tunnel.NewTunnelWithSettings([]tunnel.Rule{{ID: id, TargetHost: "127.0.0.1", TargetPort: targetLn.Addr().(*net.TCPAddr).Port}}, tunnel.NewSessionPool(1, nil), settings.Network{})
+		tun, err := tunnel.NewTunnelWithSettings([]tunnel.Rule{{ID: ruleID, TargetHost: "127.0.0.1", TargetPort: targetLn.Addr().(*net.TCPAddr).Port}}, tunnel.NewSessionPool(1, nil), settings.Network{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		tun.AddSession("primary", p)
+		if p.official != nil {
+			p.official.OnFrame(tun.UseOfficialMapping(p.official.SendFrame, controlling))
+		}
 		return tun
 	}
-	controllerTunnel := makeTunnel("3001", controller)
-	controlledTunnel := makeTunnel("3002", controlled)
+	controllerTunnel := makeTunnel(controller, true)
+	controlledTunnel := makeTunnel(controlled, false)
 	defer controllerTunnel.Stop()
 	defer controlledTunnel.Stop()
 
@@ -394,11 +449,11 @@ func TestControllerAndControlledPeersCarrySymmetricTunnel(t *testing.T) {
 	if err := controlledTunnel.Start(); err != nil {
 		t.Fatalf("start controlled tunnel: %v", err)
 	}
-	listenerAddr, err := controllerTunnel.ListenerAddr("3001")
+	listenerAddr, err := controllerTunnel.ListenerAddr(ruleID)
 	if err != nil {
 		t.Fatalf("controller listener addr: %v", err)
 	}
-	reverseListenerAddr, err := controlledTunnel.ListenerAddr("3002")
+	reverseListenerAddr, err := controlledTunnel.ListenerAddr(ruleID)
 	if err != nil {
 		t.Fatalf("controlled listener addr: %v", err)
 	}
@@ -428,6 +483,14 @@ func TestControllerAndControlledPeersCarrySymmetricTunnel(t *testing.T) {
 			t.Fatalf("missing or unordered startup milestones: start=%v ice=%v dtls=%v", start, selected, secured)
 		}
 		stats := endpoint.ConnectionStats()
+		wantQUIC := controllerQUIC && controlledQUIC && !official
+		if wantQUIC {
+			if stats.TCPProtocol != "quic" || stats.QUIC == nil || stats.QUIC.BytesSent == 0 || stats.QUIC.BytesReceived == 0 {
+				t.Fatalf("missing negotiated QUIC traffic: %+v", stats)
+			}
+		} else if stats.TCPProtocol != "sctp" || stats.QUIC != nil {
+			t.Fatalf("expected SCTP: %+v", stats)
+		}
 		if stats.BytesSent == 0 || stats.BytesReceived == 0 || stats.LocalAddr == "" || stats.RemoteAddr == "" {
 			t.Fatalf("missing selected ICE pair telemetry after bidirectional echo: %+v", stats)
 		}
@@ -460,20 +523,26 @@ func TestControllerAndControlledPeersCarrySymmetricTunnel(t *testing.T) {
 		t.Fatalf("after rejection: %q", got)
 	}
 
-	// A control message sent before the handler is installed stays on its
-	// own channel; forwarding does not consume it.
-	if err := controller.SendControl([]byte("control-test")); err != nil {
-		t.Fatal(err)
-	}
-	controlReply := make(chan string, 1)
-	controlled.OnControlMessage(func(data []byte) { controlReply <- string(data) })
-	select {
-	case got := <-controlReply:
-		if got != "control-test" {
-			t.Fatalf("control payload %q", got)
+	if official {
+		body := strings.Repeat("ack window", 560000)
+		echoThroughTunnel(t, listenerAddr.String(), body, echoes)
+		if got := <-echoes; got != body {
+			t.Fatalf("official multi-window transfer: got %d bytes, want %d", len(got), len(body))
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("lost early control message")
+	} else {
+		if err := controller.SendControl([]byte("control-test")); err != nil {
+			t.Fatal(err)
+		}
+		controlReply := make(chan string, 1)
+		controlled.OnControlMessage(func(data []byte) { controlReply <- string(data) })
+		select {
+		case got := <-controlReply:
+			if got != "control-test" {
+				t.Fatalf("control payload %q", got)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("lost early control message")
+		}
 	}
 
 	routedToController := false

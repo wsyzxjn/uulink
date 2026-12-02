@@ -34,6 +34,10 @@ func (c *Client) CreateGuest() (*GuestSession, error) {
 // CreateGuestContext requests a guest identity using ctx.
 func (c *Client) CreateGuestContext(ctx context.Context) (*GuestSession, error) {
 	cfg := *c.cfg
+	if cfg.JWT == "" && cfg.DeviceID == "" && cfg.UnboundDeviceID != "" && cfg.UnboundClientID != "" && cfg.UnboundPlatform == cfg.Identity().Platform {
+		cfg.ClientID = cfg.UnboundClientID
+		cfg.DeviceID = cfg.UnboundDeviceID
+	}
 	cfg.JWT = ""
 	cfg.UserID = ""
 	cfg.GuestID = ""
@@ -55,6 +59,9 @@ func (c *Client) CreateGuestContext(ctx context.Context) (*GuestSession, error) 
 	userID, deviceID, err := jwtClaims(token)
 	if err != nil {
 		return nil, fmt.Errorf("decode guest token: %w", err)
+	}
+	if deviceID == "" {
+		deviceID = cfg.DeviceID
 	}
 
 	return &GuestSession{GuestID: guestID, Token: token, UserID: userID, DeviceID: deviceID, ClientID: cfg.ClientID, Platform: cfg.Identity().Platform}, nil

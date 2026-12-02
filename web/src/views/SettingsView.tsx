@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from "react";
 import {
   ChevronRight,
   Copy,
@@ -9,15 +9,10 @@ import {
   Save,
   Sliders,
   UserCheck,
-} from 'lucide-react';
-import type { AccountInfo, ConfigPayload, DashboardStatus } from '@/types/uulink';
-import { copyToClipboard } from '@/lib/format';
-import {
-  UUButton,
-  UUInput,
-  UUSelect,
-  toast,
-} from '@/components/ui/Primitives';
+} from "lucide-react";
+import type { AccountInfo, ConfigPayload, DashboardStatus } from "@/types/uulink";
+import { copyToClipboard } from "@/lib/format";
+import { UUButton, UUInput, UUSelect, toast } from "@/components/ui/Primitives";
 
 interface SettingsViewProps {
   status: DashboardStatus | null;
@@ -31,26 +26,26 @@ interface SettingsViewProps {
 }
 
 const DEFAULT_NETWORK_FORM = {
-  sessionLimit: '16',
-  apiTimeout: '60',
-  transportTimeout: '30',
-  keepaliveSec: '30',
-  udpBufferMB: '4',
+  sessionLimit: "16",
+  apiTimeout: "60",
+  transportTimeout: "30",
+  keepaliveSec: "30",
+  udpBufferMB: "4",
 };
 
 function extractSettingsState(config: ConfigPayload | null, statusLevel?: string) {
-  const configLevel = (config?.log_level || statusLevel || 'info').toLowerCase();
-  const logLevel: 'debug' | 'info' | 'warn' | 'error' =
-    configLevel === 'debug' ||
-    configLevel === 'info' ||
-    configLevel === 'warn' ||
-    configLevel === 'error'
+  const configLevel = (config?.log_level || statusLevel || "info").toLowerCase();
+  const logLevel: "debug" | "info" | "warn" | "error" =
+    configLevel === "debug" ||
+    configLevel === "info" ||
+    configLevel === "warn" ||
+    configLevel === "error"
       ? configLevel
-      : 'info';
+      : "info";
   return {
-    hostname: config?.hostname || '',
+    hostname: config?.hostname || "",
     platform: String(config?.platform || 0),
-    sessionMode: (config?.session_mode === 'manual' ? 'manual' : 'auto') as 'auto' | 'manual',
+    sessionMode: (config?.session_mode === "manual" ? "manual" : "auto") as "auto" | "manual",
     sessions: String(config?.sessions || 4),
     logLevel,
     sessionLimit: String(config?.network?.session_limit || 16),
@@ -58,10 +53,7 @@ function extractSettingsState(config: ConfigPayload | null, statusLevel?: string
     transportTimeout: String(config?.network?.transport_timeout_seconds || 30),
     keepaliveSec: String(config?.network?.keepalive_seconds || 30),
     udpBufferMB: String(
-      Math.max(
-        1,
-        Math.round((config?.network?.udp_buffer_bytes || 4194304) / (1024 * 1024)),
-      ),
+      Math.max(1, Math.round((config?.network?.udp_buffer_bytes || 4194304) / (1024 * 1024))),
     ),
   };
 }
@@ -81,80 +73,45 @@ export function SettingsView({
     [config, status?.log_level],
   );
 
-  const [hostname, setHostname] = useState(baseline.hostname);
-  const [platform, setPlatform] = useState(baseline.platform);
-  const [sessionMode, setSessionMode] = useState<'auto' | 'manual'>(baseline.sessionMode);
-  const [sessions, setSessions] = useState(baseline.sessions);
-  const [logLevel, setLogLevel] = useState<'debug' | 'info' | 'warn' | 'error'>(baseline.logLevel);
-  const [sessionLimit, setSessionLimit] = useState(baseline.sessionLimit);
-  const [apiTimeout, setApiTimeout] = useState(baseline.apiTimeout);
-  const [transportTimeout, setTransportTimeout] = useState(baseline.transportTimeout);
-  const [keepaliveSec, setKeepaliveSec] = useState(baseline.keepaliveSec);
-  const [udpBufferMB, setUdpBufferMB] = useState(baseline.udpBufferMB);
+  const [form, setForm] = useState(baseline);
   const [saving, setSaving] = useState(false);
 
-  const resetForm = useCallback(() => {
-    setHostname(baseline.hostname);
-    setPlatform(baseline.platform);
-    setSessionMode(baseline.sessionMode);
-    setSessions(baseline.sessions);
-    setLogLevel(baseline.logLevel);
-    setSessionLimit(baseline.sessionLimit);
-    setApiTimeout(baseline.apiTimeout);
-    setTransportTimeout(baseline.transportTimeout);
-    setKeepaliveSec(baseline.keepaliveSec);
-    setUdpBufferMB(baseline.udpBufferMB);
-  }, [baseline]);
+  const updateForm = (patch: Partial<typeof form>) =>
+    setForm((current) => ({ ...current, ...patch }));
 
-  useEffect(() => {
-    resetForm();
-  }, [resetForm]);
+  useEffect(() => setForm(baseline), [baseline]);
 
-  const dirty = Boolean(
-    config &&
-      (hostname !== baseline.hostname ||
-        platform !== baseline.platform ||
-        sessionMode !== baseline.sessionMode ||
-        sessions !== baseline.sessions ||
-        logLevel !== baseline.logLevel ||
-        sessionLimit !== baseline.sessionLimit ||
-        apiTimeout !== baseline.apiTimeout ||
-        transportTimeout !== baseline.transportTimeout ||
-        keepaliveSec !== baseline.keepaliveSec ||
-        udpBufferMB !== baseline.udpBufferMB),
-  );
+  const dirty =
+    !!config &&
+    (Object.keys(form) as (keyof typeof form)[]).some((key) => form[key] !== baseline[key]);
 
   useEffect(() => {
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
 
   const handleResetNetworkDefaults = () => {
-    setSessionLimit(DEFAULT_NETWORK_FORM.sessionLimit);
-    setApiTimeout(DEFAULT_NETWORK_FORM.apiTimeout);
-    setTransportTimeout(DEFAULT_NETWORK_FORM.transportTimeout);
-    setKeepaliveSec(DEFAULT_NETWORK_FORM.keepaliveSec);
-    setUdpBufferMB(DEFAULT_NETWORK_FORM.udpBufferMB);
-    toast.info({ title: '已填充推荐网络默认值', description: '点击“保存设置”写入 config.json。' });
+    updateForm(DEFAULT_NETWORK_FORM);
+    toast.info({ title: "已填充推荐网络默认值", description: "点击“保存设置”写入 config.json。" });
   };
 
   const handleSave = async () => {
     if (!config) return;
     setSaving(true);
     try {
-      const udpBytes = Math.max(1, Number(udpBufferMB) || 4) * 1024 * 1024;
+      const udpBytes = Math.max(1, Number(form.udpBufferMB) || 4) * 1024 * 1024;
       await onSaveConfig({
         ...config,
-        hostname: hostname.trim(),
-        platform: Number(platform) || 0,
-        session_mode: sessionMode,
-        sessions: Math.max(1, Number(sessions) || 4),
-        log_level: logLevel,
+        hostname: form.hostname.trim(),
+        platform: Number(form.platform) || 0,
+        session_mode: form.sessionMode,
+        sessions: Math.max(1, Number(form.sessions) || 4),
+        log_level: form.logLevel,
         network: {
           ...config.network,
-          session_limit: Math.min(64, Math.max(1, Number(sessionLimit) || 16)),
-          api_timeout_seconds: Math.max(5, Number(apiTimeout) || 60),
-          transport_timeout_seconds: Math.max(5, Number(transportTimeout) || 30),
-          keepalive_seconds: Math.max(5, Number(keepaliveSec) || 30),
+          session_limit: Math.min(64, Math.max(1, Number(form.sessionLimit) || 16)),
+          api_timeout_seconds: Math.max(5, Number(form.apiTimeout) || 60),
+          transport_timeout_seconds: Math.max(5, Number(form.transportTimeout) || 30),
+          keepalive_seconds: Math.max(5, Number(form.keepaliveSec) || 30),
           udp_buffer_bytes: udpBytes,
         },
       });
@@ -164,16 +121,12 @@ export function SettingsView({
   };
 
   const accountPillTone = account?.valid
-    ? 'uu-status-tag--success'
+    ? "uu-status-tag--success"
     : account?.logged_in
-      ? 'uu-status-tag--warning'
-      : '';
+      ? "uu-status-tag--warning"
+      : "";
 
-  const accountState = account?.valid
-    ? '凭证有效'
-    : account?.logged_in
-      ? '凭证已过期'
-      : '访客状态';
+  const accountState = account?.valid ? "凭证有效" : account?.logged_in ? "凭证已过期" : "访客状态";
 
   return (
     <div>
@@ -186,13 +139,13 @@ export function SettingsView({
         </div>
         <div className="page-actions">
           <UUButton
-            variant={dirty ? 'primary' : 'secondary'}
+            variant={dirty ? "primary" : "secondary"}
             loading={saving}
             disabled={!config || !dirty}
             onClick={() => void handleSave()}
           >
             <Save className="w-4 h-4" />
-            {dirty ? '保存设置' : '已同步'}
+            {dirty ? "保存设置" : "已同步"}
           </UUButton>
         </div>
       </header>
@@ -202,28 +155,28 @@ export function SettingsView({
           <div className="account-row">
             <div className="account-main">
               <div className="account-avatar-lg">
-                {account?.nickname ? account.nickname.slice(0, 1).toUpperCase() : 'UU'}
+                {account?.nickname ? account.nickname.slice(0, 1).toUpperCase() : "UU"}
               </div>
               <div className="min-w-0">
                 <div className="account-name">
                   <h2 id="account-title">
-                    {account?.valid ? account.nickname || '已登录 UU 远程账号' : '未登录账号'}
+                    {account?.valid ? account.nickname || "已登录 UU 远程账号" : "未登录账号"}
                   </h2>
                   <span className={`uu-status-tag ${accountPillTone}`}>
                     <span
                       className={`state-dot ${
                         account?.valid
-                          ? 'is-live'
+                          ? "is-live"
                           : account?.logged_in
-                            ? 'is-warning'
-                            : 'state-stopped'
+                            ? "is-warning"
+                            : "state-stopped"
                       }`}
                     />
                     {accountState}
                   </span>
                 </div>
                 <div className="account-ids">
-                  User ID {account?.user_id || '-'} · Client ID {config?.client_id || '-'}
+                  User ID {account?.user_id || "-"} · Client ID {config?.client_id || "-"}
                 </div>
                 {account?.error && <div className="account-error">{account.error}</div>}
               </div>
@@ -237,7 +190,7 @@ export function SettingsView({
               {account?.logged_in ? (
                 <>
                   <UUButton
-                    variant={account.valid ? 'secondary' : 'primary'}
+                    variant={account.valid ? "secondary" : "primary"}
                     size="sm"
                     onClick={onOpenLogin}
                   >
@@ -273,8 +226,8 @@ export function SettingsView({
                   设备显示名称 <code>hostname</code>
                 </label>
                 <UUInput
-                  value={hostname}
-                  onChange={(event) => setHostname(event.target.value)}
+                  value={form.hostname}
+                  onChange={(event) => updateForm({ hostname: event.target.value })}
                   placeholder="留空则使用系统主机名"
                   aria-label="设备显示名称"
                 />
@@ -285,13 +238,13 @@ export function SettingsView({
                   协议平台身份 <code>platform</code>
                 </label>
                 <UUSelect
-                  value={platform}
-                  onValueChange={setPlatform}
+                  value={form.platform}
+                  onValueChange={(platform) => updateForm({ platform })}
                   ariaLabel="协议平台身份"
                   options={[
-                    { value: '0', label: '自动跟随当前系统' },
-                    { value: '4', label: 'macOS' },
-                    { value: '1', label: 'Windows' },
+                    { value: "0", label: "自动跟随当前系统" },
+                    { value: "4", label: "macOS" },
+                    { value: "1", label: "Windows" },
                   ]}
                 />
               </div>
@@ -301,12 +254,12 @@ export function SettingsView({
                   中继池策略 <code>session_mode</code>
                 </label>
                 <UUSelect
-                  value={sessionMode}
-                  onValueChange={setSessionMode}
+                  value={form.sessionMode}
+                  onValueChange={(sessionMode) => updateForm({ sessionMode })}
                   ariaLabel="中继池策略"
                   options={[
-                    { value: 'auto', label: '自动，检测到中继后扩容' },
-                    { value: 'manual', label: '手动，固定会话数量' },
+                    { value: "auto", label: "自动，检测到中继后扩容" },
+                    { value: "manual", label: "手动，固定会话数量" },
                   ]}
                 />
               </div>
@@ -319,8 +272,8 @@ export function SettingsView({
                   type="number"
                   min={1}
                   max={64}
-                  value={sessions}
-                  onChange={(event) => setSessions(event.target.value)}
+                  value={form.sessions}
+                  onChange={(event) => updateForm({ sessions: event.target.value })}
                   className="font-mono-code"
                   aria-label="默认目标会话数"
                 />
@@ -331,14 +284,14 @@ export function SettingsView({
                   运行时日志级别 <code>log_level</code>
                 </label>
                 <UUSelect
-                  value={logLevel}
-                  onValueChange={setLogLevel}
+                  value={form.logLevel}
+                  onValueChange={(logLevel) => updateForm({ logLevel })}
                   ariaLabel="日志级别"
                   options={[
-                    { value: 'debug', label: 'DEBUG，详细协议日志' },
-                    { value: 'info', label: 'INFO，标准运行日志' },
-                    { value: 'warn', label: 'WARN，仅告警与错误' },
-                    { value: 'error', label: 'ERROR，仅错误' },
+                    { value: "debug", label: "DEBUG，详细协议日志" },
+                    { value: "info", label: "INFO，标准运行日志" },
+                    { value: "warn", label: "WARN，仅告警与错误" },
+                    { value: "error", label: "ERROR，仅错误" },
                   ]}
                 />
               </div>
@@ -349,7 +302,7 @@ export function SettingsView({
                 </label>
                 <div className="input-with-action">
                   <UUInput
-                    value={config?.device_id || status?.device_id || '未注册'}
+                    value={config?.device_id || status?.device_id || "未注册"}
                     readOnly
                     className="font-mono-code text-[var(--uu-text-secondary)]"
                     aria-label="本机设备 ID"
@@ -360,7 +313,7 @@ export function SettingsView({
                       const id = config?.device_id || status?.device_id;
                       if (!id) return;
                       void copyToClipboard(id).then((ok) => {
-                        if (ok) toast.success({ title: '已复制设备 ID', description: id });
+                        if (ok) toast.success({ title: "已复制设备 ID", description: id });
                       });
                     }}
                     disabled={!(config?.device_id || status?.device_id)}
@@ -389,8 +342,8 @@ export function SettingsView({
                       type="number"
                       min={1}
                       max={64}
-                      value={sessionLimit}
-                      onChange={(event) => setSessionLimit(event.target.value)}
+                      value={form.sessionLimit}
+                      onChange={(event) => updateForm({ sessionLimit: event.target.value })}
                       className="font-mono-code"
                       aria-label="会话池上限"
                     />
@@ -402,8 +355,8 @@ export function SettingsView({
                     </label>
                     <UUInput
                       type="number"
-                      value={apiTimeout}
-                      onChange={(event) => setApiTimeout(event.target.value)}
+                      value={form.apiTimeout}
+                      onChange={(event) => updateForm({ apiTimeout: event.target.value })}
                       className="font-mono-code"
                       aria-label="API 超时秒数"
                     />
@@ -415,8 +368,8 @@ export function SettingsView({
                     </label>
                     <UUInput
                       type="number"
-                      value={transportTimeout}
-                      onChange={(event) => setTransportTimeout(event.target.value)}
+                      value={form.transportTimeout}
+                      onChange={(event) => updateForm({ transportTimeout: event.target.value })}
                       className="font-mono-code"
                       aria-label="传输握手超时秒数"
                     />
@@ -428,8 +381,8 @@ export function SettingsView({
                     </label>
                     <UUInput
                       type="number"
-                      value={keepaliveSec}
-                      onChange={(event) => setKeepaliveSec(event.target.value)}
+                      value={form.keepaliveSec}
+                      onChange={(event) => updateForm({ keepaliveSec: event.target.value })}
                       className="font-mono-code"
                       aria-label="心跳保活秒数"
                     />
@@ -443,13 +396,12 @@ export function SettingsView({
                       type="number"
                       min={1}
                       max={64}
-                      value={udpBufferMB}
-                      onChange={(event) => setUdpBufferMB(event.target.value)}
+                      value={form.udpBufferMB}
+                      onChange={(event) => updateForm({ udpBufferMB: event.target.value })}
                       className="font-mono-code"
                       aria-label="UDP 缓冲区 MB"
                     />
                   </div>
-
                 </div>
 
                 <div className="mt-4 flex justify-end">
@@ -463,8 +415,8 @@ export function SettingsView({
           </div>
 
           <div className="settings-meta">
-            <span>{status?.version_full || 'uulink dashboard'}</span>
-            <span>配置文件 {status?.config_path || 'config.json'}</span>
+            <span>{status?.version_full || "uulink dashboard"}</span>
+            <span>配置文件 {status?.config_path || "config.json"}</span>
           </div>
         </section>
       </div>
@@ -476,11 +428,16 @@ export function SettingsView({
             <span>系统设置有未保存的更改</span>
           </div>
           <div className="dirty-bar-actions">
-            <UUButton variant="ghost" size="sm" onClick={resetForm}>
+            <UUButton variant="ghost" size="sm" onClick={() => setForm(baseline)}>
               <RotateCcw className="w-3.5 h-3.5" />
               放弃
             </UUButton>
-            <UUButton variant="primary" size="sm" loading={saving} onClick={() => void handleSave()}>
+            <UUButton
+              variant="primary"
+              size="sm"
+              loading={saving}
+              onClick={() => void handleSave()}
+            >
               <Save className="w-3.5 h-3.5" />
               保存设置
             </UUButton>

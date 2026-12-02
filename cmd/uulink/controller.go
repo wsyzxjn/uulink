@@ -18,6 +18,7 @@ import (
 )
 
 type controllerOptions struct {
+	official bool
 	// deviceID is the target device for a same-account join. It is already
 	// resolved against the config and validated by the caller.
 	deviceID          string
@@ -53,6 +54,14 @@ var (
 	errP2PTimeout      = errors.New("p2p connection timeout")
 	errSignalingClosed = errors.New("signaling connection closed unexpectedly")
 )
+
+func runControllerWithFallback(ctx context.Context, client *api.Client, cfg *auth.Config, policy tunnel.SecurityPolicy, options controllerOptions, onEvent func(string, error)) error {
+	return runWithRelayFallbackContext(ctx, options.transportMode, options.p2pTimeout, onEvent, func(runCtx context.Context, mode peer.TransportMode, ready func()) error {
+		options.transportMode = mode
+		options.onReady = ready
+		return runController(runCtx, client, cfg, policy, options)
+	})
+}
 
 func runController(ctx context.Context, client *api.Client, cfg *auth.Config, secPolicy tunnel.SecurityPolicy, options controllerOptions) error {
 	if err := cfg.Validate(); err != nil {
@@ -126,11 +135,8 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 			var identity *api.DeviceIdentity
 			guestSession, identity, guestErr = client.CreateUnboundGuestContext(ctx, "guest-controller")
 			if guestErr == nil && identity != nil {
-				cfg.ClientID = identity.ClientID
-				cfg.DeviceID = identity.DeviceID
-				cfg.Platform = identity.Platform
-				if options.configPath != "" {
-					_ = auth.SaveConfigFile(options.configPath, cfg)
+				if err := saveUnboundIdentity(options.configPath, identity); err != nil {
+					return fmt.Errorf("save unbound device identity: %w", err)
 				}
 			}
 		}
@@ -212,7 +218,12 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 		peerDeviceID = controllerGuestDeviceID
 		logging.Debugf("control ConnectOptions device_id=%s auth_device_id=%s", peerDeviceID, cfg.DeviceID)
 	}
+	var official *peer.OfficialChannels
+	if options.official {
+		official = peer.NewOfficialChannels(transportTimeout)
+	}
 	p, err := peer.NewController(&peer.Config{
+		Official:      official,
 		Capability:    capability,
 		VersionName:   cfg.Identity().VersionName,
 		Platform:      cfg.Identity().Platform,
@@ -249,7 +260,11 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 	tun.SetSecurityPolicy(secPolicy)
 	defer attachTelemetry(ctx, p, pool, tun)()
 	tun.AddSession("primary", p)
-	p.OnControlMessage(func(data []byte) { negotiator.handle(data) })
+	if official != nil {
+		official.OnFrame(tun.UseOfficialMapping(official.SendFrame, true))
+	} else {
+		p.OnControlMessage(func(data []byte) { negotiator.handle(data) })
+	}
 	p.OnModeChange(pool.OnModeDetected)
 	runErr := make(chan error, 1)
 	monitorPrimary(expandSet.ctx, p, runErr)

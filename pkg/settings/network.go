@@ -23,6 +23,7 @@ type Network struct {
 	UDPBufferBytes           int      `json:"udp_buffer_bytes,omitempty"`
 	UDPIdleTimeoutSeconds    int      `json:"udp_idle_timeout_seconds,omitempty"`
 	PathProbeIntervalSeconds int      `json:"path_probe_interval_seconds,omitempty"`
+	EnableQUIC               bool     `json:"enable_quic,omitempty"`
 	SCTPReceiveBufferBytes   int      `json:"sctp_receive_buffer_bytes,omitempty"`
 	SCTPMinCwndBytes         int      `json:"sctp_min_cwnd_bytes,omitempty"`
 	SCTPCwndCAStepBytes      int      `json:"sctp_cwnd_ca_step_bytes,omitempty"`

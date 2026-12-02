@@ -18,6 +18,7 @@ import (
 
 	"github.com/pion/datachannel"
 	"github.com/wsyzxjn/uulink/pkg/logging"
+	"github.com/wsyzxjn/uulink/pkg/proto/gvpb"
 	"github.com/wsyzxjn/uulink/pkg/settings"
 )
 
@@ -248,6 +249,7 @@ type Stats struct {
 type Tunnel struct {
 	network        settings.Network
 	pool           *SessionPool
+	official       *officialMapping
 	rules          map[string]Rule
 	listeners      map[string]mappingListener
 	mu             sync.Mutex
@@ -447,6 +449,10 @@ func (t *Tunnel) acceptLoop(rule Rule, listener net.Listener) {
 
 func (t *Tunnel) forward(s *session, conn net.Conn, rule Rule) {
 	defer s.active.Add(-1)
+	if t.official != nil {
+		t.official.forward(s.ctx, conn, rule)
+		return
+	}
 	ctx, cancel := context.WithTimeout(s.ctx, time.Duration(t.network.TransportTimeoutSeconds)*time.Second)
 	ch, err := s.peer.OpenTCP(ctx)
 	cancel()
@@ -540,7 +546,14 @@ func (t *Tunnel) closeChannel(ctx context.Context, ch datachannel.ReadWriteClose
 	}
 }
 
-func interrupt(ch datachannel.ReadWriteCloserDeadliner, conn net.Conn) {
+type tcpChannel interface {
+	io.Writer
+	datachannel.Reader
+	datachannel.ReadDeadliner
+	datachannel.WriteDeadliner
+}
+
+func interrupt(ch tcpChannel, conn net.Conn) {
 	now := time.Now()
 	_ = ch.SetReadDeadline(now)
 	_ = ch.SetWriteDeadline(now)
@@ -549,7 +562,7 @@ func interrupt(ch datachannel.ReadWriteCloserDeadliner, conn net.Conn) {
 	}
 }
 
-func (t *Tunnel) bridge(ctx context.Context, conn net.Conn, ch datachannel.ReadWriteCloserDeadliner) {
+func (t *Tunnel) bridge(ctx context.Context, conn net.Conn, ch tcpChannel) {
 	t.configureTCPConn(conn)
 	t.activeStreams.Add(1)
 	t.totalStreams.Add(1)
@@ -610,7 +623,7 @@ func (t *Tunnel) bridge(ctx context.Context, conn net.Conn, ch datachannel.ReadW
 	}
 }
 
-func (t *Tunnel) sendTCP(conn net.Conn, ch datachannel.ReadWriteCloserDeadliner, progress func()) error {
+func (t *Tunnel) sendTCP(conn net.Conn, ch tcpChannel, progress func()) error {
 	buf := streamBufPool.Get().(*[32 << 10]byte)
 	defer streamBufPool.Put(buf)
 	for {
@@ -633,12 +646,16 @@ func (t *Tunnel) sendTCP(conn net.Conn, ch datachannel.ReadWriteCloserDeadliner,
 	}
 }
 
-func (t *Tunnel) receiveTCP(conn net.Conn, ch datachannel.ReadWriteCloserDeadliner, peerEOF chan<- struct{}, progress func()) error {
+func (t *Tunnel) receiveTCP(conn net.Conn, ch tcpChannel, peerEOF chan<- struct{}, progress func()) error {
+	official, mapping := ch.(*officialStream)
 	buf := streamBufPool.Get().(*[32 << 10]byte)
 	defer streamBufPool.Put(buf)
 	closedWrite := false
 	for {
 		n, text, err := ch.ReadDataChannel(buf[:])
+		if closedWrite && errors.Is(err, io.EOF) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -660,6 +677,11 @@ func (t *Tunnel) receiveTCP(conn net.Conn, ch datachannel.ReadWriteCloserDeadlin
 		t.bytesReceived.Add(uint64(written))
 		if err != nil {
 			return err
+		}
+		if mapping && len(official.unread) == 0 {
+			if err := official.send(gvpb.TypeDataAck, nil); err != nil {
+				return err
+			}
 		}
 		progress()
 	}

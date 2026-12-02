@@ -1,5 +1,5 @@
-import type { InputHTMLAttributes, ReactNode } from 'react';
-import { Button } from '@ui-sdk/react/button';
+import type { InputHTMLAttributes, ReactNode } from "react";
+import { Button } from "@ui-sdk/react/button";
 import {
   Dialog,
   DialogBackdrop,
@@ -7,12 +7,12 @@ import {
   DialogContent,
   DialogDescription,
   DialogTitle,
-} from '@ui-sdk/react/dialog';
+} from "@ui-sdk/react/dialog";
 import {
   SegmentedControl,
   SegmentedControlIndicator,
   SegmentedControlItem,
-} from '@ui-sdk/react/segmented-control';
+} from "@ui-sdk/react/segmented-control";
 import {
   Select,
   SelectContent,
@@ -21,9 +21,9 @@ import {
   SelectItemText,
   SelectTrigger,
   SelectValue,
-} from '@ui-sdk/react/select';
-import { Switch, SwitchThumb } from '@ui-sdk/react/switch';
-import { Tabs, TabsList, TabsPanel, TabsTab } from '@ui-sdk/react/tabs';
+} from "@ui-sdk/react/select";
+import { Switch, SwitchThumb } from "@ui-sdk/react/switch";
+import { Tabs, TabsList, TabsPanel, TabsTab } from "@ui-sdk/react/tabs";
 import {
   Toast,
   ToastClose,
@@ -31,8 +31,8 @@ import {
   ToastRegion,
   ToastTitle,
   toast,
-} from '@ui-sdk/react/toast';
-import { Check, ChevronDown, Loader2, X } from 'lucide-react';
+} from "@ui-sdk/react/toast";
+import { Check, ChevronDown, Loader2, X } from "lucide-react";
 
 export { toast };
 
@@ -63,12 +63,7 @@ export function UULogo({ size = 28 }: { size?: number }) {
       />
       <circle cx="6.5" cy="6.25" r="2.2" fill="var(--uu-accent)" />
       <circle cx="25.5" cy="25.75" r="2.2" fill="currentColor" />
-      <path
-        d="M13.25 16h5.5"
-        stroke="var(--uu-accent)"
-        strokeWidth="2.1"
-        strokeLinecap="round"
-      />
+      <path d="M13.25 16h5.5" stroke="var(--uu-accent)" strokeWidth="2.1" strokeLinecap="round" />
     </svg>
   );
 }
@@ -76,8 +71,8 @@ export function UULogo({ size = 28 }: { size?: number }) {
 /* ==========================================================================
    Buttons
    ========================================================================== */
-type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger' | 'outline';
-type ButtonSize = 'sm' | 'md' | 'lg';
+type ButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "outline";
+type ButtonSize = "sm" | "md" | "lg";
 
 interface UUButtonProps {
   variant?: ButtonVariant;
@@ -86,19 +81,19 @@ interface UUButtonProps {
   disabled?: boolean;
   className?: string;
   title?: string;
-  type?: 'button' | 'submit' | 'reset';
+  type?: "button" | "submit" | "reset";
   onClick?: () => void | Promise<unknown>;
   children: ReactNode;
 }
 
 export function UUButton({
-  variant = 'secondary',
-  size = 'md',
+  variant = "secondary",
+  size = "md",
   loading = false,
   disabled = false,
-  className = '',
+  className = "",
   title,
-  type = 'button',
+  type = "button",
   onClick,
   children,
 }: UUButtonProps) {
@@ -119,10 +114,7 @@ export function UUButton({
 /* ==========================================================================
    Inputs
    ========================================================================== */
-export function UUInput({
-  className = '',
-  ...props
-}: InputHTMLAttributes<HTMLInputElement>) {
+export function UUInput({ className = "", ...props }: InputHTMLAttributes<HTMLInputElement>) {
   return (
     <input
       {...props}
@@ -171,7 +163,7 @@ export function UUSelect<T extends string = string>({
   value,
   onValueChange,
   options,
-  placeholder = '请选择',
+  placeholder = "请选择",
   disabled = false,
   ariaLabel,
 }: {
@@ -227,7 +219,7 @@ export function UUSegmented<T extends string = string>({
   value,
   onValueChange,
   options,
-  className = '',
+  className = "",
 }: {
   value: T;
   onValueChange: (val: T) => void;
@@ -244,11 +236,7 @@ export function UUSegmented<T extends string = string>({
     >
       <SegmentedControlIndicator className="uu-segmented-indicator" />
       {options.map((opt) => (
-        <SegmentedControlItem
-          key={opt.value}
-          value={opt.value}
-          className="uu-segmented-item"
-        >
+        <SegmentedControlItem key={opt.value} value={opt.value} className="uu-segmented-item">
           {opt.label}
         </SegmentedControlItem>
       ))}
@@ -265,7 +253,7 @@ export function UUDialog({
   title,
   description,
   children,
-  widthClass = '',
+  widthClass = "",
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;

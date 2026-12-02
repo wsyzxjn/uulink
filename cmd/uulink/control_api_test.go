@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -103,6 +104,27 @@ func TestDashboardServerAPI(t *testing.T) {
 		t.Fatalf("unexpected persisted config: %+v", gotCfg)
 	}
 
+	for _, update := range []struct {
+		network string
+		quic    bool
+		probe   int
+	}{
+		{`{"enable_quic":true,"path_probe_interval_seconds":7}`, true, 7},
+		{`{"enable_quic":false}`, false, 7},
+		{`{"path_probe_interval_seconds":0}`, false, 0},
+	} {
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, authReq(http.MethodPut, "/api/config", bytes.NewBufferString(`{"network":`+update.network+`}`)))
+		saved, err := auth.LoadConfigFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.Code != http.StatusOK || saved.Network.EnableQUIC != update.quic || saved.Network.PathProbeIntervalSeconds != update.probe ||
+			saved.Hostname != "studio-mac" || len(saved.Mappings) != 2 || len(saved.AllowedPorts) != 3 {
+			t.Fatalf("sparse network update %s was not persisted independently (HTTP %d)", update.network, rec.Code)
+		}
+	}
+
 	// 4. GET /api/logs includes recent logging entries
 	logging.Infof("dashboard test log marker")
 	req = authReq(http.MethodGet, "/api/logs", nil)
@@ -136,6 +158,40 @@ func TestDashboardServerAPI(t *testing.T) {
 	snap := sink.snapshot()
 	if snap.ActiveSessions != 0 || snap.ActiveStreams != 0 || snap.BytesSent != 0 || snap.BytesReceived != 0 {
 		t.Fatalf("unexpected non-zero empty telemetry snapshot: %+v", snap)
+	}
+}
+
+func TestTunnelRequestMappingSelection(t *testing.T) {
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"code":1120,"msg":"test finished"}`))
+	}))
+	defer gateway.Close()
+	server := &dashboardServer{configPath: filepath.Join(t.TempDir(), "config.json"), tunnels: make(map[string]*managedTunnel)}
+	defer server.stopAllTunnels()
+	cfg := &auth.Config{
+		ClientID: "test-client", DeviceID: "test-local", JWT: "test-token", APIBaseURL: gateway.URL,
+		Mappings: []auth.PortMapping{{Protocol: "udp", LocalPort: 15353, RemotePort: 53}},
+	}
+	if err := auth.SaveConfigFile(server.configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		options string
+		rules   int
+	}{
+		{"", 1},
+		{`,"use_config_mappings":true`, 1},
+		{`,"use_config_mappings":false`, 0},
+		{`,"official":true,"use_config_mappings":false,"mappings":[]`, 0},
+		{`,"official":true,"mappings":[{"local_port":12222,"remote_port":22}]`, 1},
+	} {
+		body := `{"kind":"connect","device_id":"test-target"` + test.options + `}`
+		response := httptest.NewRecorder()
+		server.handleTunnels(response, httptest.NewRequest(http.MethodPost, "/api/tunnels", strings.NewReader(body)))
+		var started managedTunnel
+		if response.Code != http.StatusCreated || json.Unmarshal(response.Body.Bytes(), &started) != nil || len(started.Rules) != test.rules {
+			t.Fatalf("tunnel request %s: status=%d rules=%d, want %d", body, response.Code, len(started.Rules), test.rules)
+		}
 	}
 }
 

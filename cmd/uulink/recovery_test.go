@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/wsyzxjn/uulink/pkg/api"
+	"github.com/wsyzxjn/uulink/pkg/auth"
 	"github.com/wsyzxjn/uulink/pkg/peer"
 )
 
@@ -130,18 +131,18 @@ func TestRecoverTunnelReturnsPermanentErrorsImmediately(t *testing.T) {
 	calls := 0
 	want := permanent(errors.New("bad flags"))
 	start := time.Now()
-	err := recoverTunnel(func(context.Context) error {
+	err := recoverTunnelContext(t.Context(), nil, func(context.Context, func()) error {
 		calls++
 		return want
 	})
 	if !errors.Is(err, want) {
-		t.Fatalf("recoverTunnel() = %v, want %v", err, want)
+		t.Fatalf("recovery returned %v, want %v", err, want)
 	}
 	if calls != 1 {
 		t.Fatalf("run called %d times, want 1", calls)
 	}
 	if time.Since(start) > 500*time.Millisecond {
-		t.Fatal("recoverTunnel waited before returning a permanent error")
+		t.Fatal("recovery waited before returning a permanent error")
 	}
 }
 
@@ -149,24 +150,24 @@ func TestRecoverTunnelStopsOnControllerVersionTooLow(t *testing.T) {
 	calls := 0
 	want := &api.ResponseError{Code: api.CodeControllerVersionTooLow, Message: "controller version too low"}
 	start := time.Now()
-	err := recoverTunnel(func(context.Context) error {
+	err := recoverTunnelContext(t.Context(), nil, func(context.Context, func()) error {
 		calls++
 		return fmt.Errorf("join share room: %w", want)
 	})
 	if !errors.Is(err, want) {
-		t.Fatalf("recoverTunnel() = %v, want %v", err, want)
+		t.Fatalf("recovery returned %v, want %v", err, want)
 	}
 	if calls != 1 {
 		t.Fatalf("run called %d times, want 1", calls)
 	}
 	if time.Since(start) > 500*time.Millisecond {
-		t.Fatal("recoverTunnel retried a controller version mismatch")
+		t.Fatal("recovery retried a controller version mismatch")
 	}
 }
 
 func TestRecoverTunnelRetriesTransientErrors(t *testing.T) {
 	calls := 0
-	err := recoverTunnel(func(context.Context) error {
+	err := recoverTunnelContext(t.Context(), nil, func(context.Context, func()) error {
 		calls++
 		if calls < 2 {
 			return errors.New("transient")
@@ -174,7 +175,7 @@ func TestRecoverTunnelRetriesTransientErrors(t *testing.T) {
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("recoverTunnel() = %v, want nil", err)
+		t.Fatalf("recovery returned %v, want nil", err)
 	}
 	if calls != 2 {
 		t.Fatalf("run called %d times, want 2", calls)
@@ -189,7 +190,7 @@ func TestRunWithRelayFallbackSwitchesModeAndProbesP2PAgain(t *testing.T) {
 	t.Cleanup(func() { relayProbeAfter = previous })
 
 	var modes []peer.TransportMode
-	err := runWithRelayFallback(peer.TransportAuto, time.Second, func(_ context.Context, mode peer.TransportMode, ready func()) error {
+	err := runWithRelayFallbackContext(t.Context(), peer.TransportAuto, time.Second, nil, func(_ context.Context, mode peer.TransportMode, ready func()) error {
 		modes = append(modes, mode)
 		switch len(modes) {
 		case 1:
@@ -203,7 +204,7 @@ func TestRunWithRelayFallbackSwitchesModeAndProbesP2PAgain(t *testing.T) {
 		}
 	})
 	if err != nil {
-		t.Fatalf("runWithRelayFallback() = %v", err)
+		t.Fatalf("relay fallback returned %v", err)
 	}
 	want := []peer.TransportMode{peer.TransportAuto, peer.TransportRelay, peer.TransportAuto}
 	if fmt.Sprint(modes) != fmt.Sprint(want) {
@@ -244,11 +245,13 @@ func TestRecoverTunnelStopsOnInterrupt(t *testing.T) {
 	calls := 0
 	done := make(chan error, 1)
 	go func() {
-		done <- recoverTunnel(func(ctx context.Context) error {
-			calls++
-			close(started)
-			<-ctx.Done()
-			return errors.New("attempt aborted")
+		done <- runWithControlAPI(&globalOptions{}, &auth.Config{}, managedTunnel{}, func(ctx context.Context, onEvent func(string, error), _ func(string, string)) error {
+			return recoverTunnelContext(ctx, onEvent, func(ctx context.Context, _ func()) error {
+				calls++
+				close(started)
+				<-ctx.Done()
+				return errors.New("attempt aborted")
+			})
 		})
 	}()
 	<-started
@@ -258,10 +261,10 @@ func TestRecoverTunnelStopsOnInterrupt(t *testing.T) {
 	select {
 	case err := <-done:
 		if err != nil {
-			t.Fatalf("recoverTunnel() = %v, want nil after interrupt", err)
+			t.Fatalf("recovery returned %v, want nil after interrupt", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("recoverTunnel did not stop after SIGINT")
+		t.Fatal("recovery did not stop after SIGINT")
 	}
 	if calls != 1 {
 		t.Fatalf("run called %d times, want 1", calls)

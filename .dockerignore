@@ -5,20 +5,45 @@
 .github
 .gitignore
 
-# Local credentials and runtime state (never bake these into an image)
-config.json
-config.test.local.json
-*.log
-*.jsonl
+# Local profiles, environment and session exports
+**/config.json
+config.*.json
+!config.example.json
+!config.*.example.json
+**/config.local.json
+**/config.*.local.json
+**/config*.json.bak*
+**/.uulink-config-*
+**/.uulink-json-*
+**/.env
+**/.env.*
+room.json
+share.json
+**/*.room
+**/*.log
+**/*.jsonl
+**/*.pprof
+**/*.pcap
+**/*.pcapng
 
-# Local-only working directories
+# Directories and files unused by the default build
 doc/
 workspace/
 dist/
+web/
+build/quic/
+tools/perf/
+cmd/tmpcontrolid/
+trial-*.json
+**/__pycache__/
 
 # Prebuilt binaries and release archives
 /uulink
-/uulink.exe
+/uulink-pr527
+/uulink-quic
+/uulink-*-amd64
+/uulink-*-arm64
+/mc-link
 *.exe
 *.dll
 *.so

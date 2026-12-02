@@ -1,13 +1,7 @@
-export type NavTab =
-  | 'overview'
-  | 'devices'
-  | 'share'
-  | 'mappings'
-  | 'logs'
-  | 'settings';
+export type NavTab = "overview" | "devices" | "share" | "mappings" | "logs" | "settings";
 
 export interface PortMapping {
-  protocol?: 'tcp' | 'udp';
+  protocol?: "tcp" | "udp";
   session_slot?: number;
   rule_id?: string;
   local_host?: string;
@@ -19,7 +13,7 @@ export interface PortMapping {
 
 export interface TunnelRule {
   ID: string;
-  Protocol?: 'tcp' | 'udp';
+  Protocol?: "tcp" | "udp";
   SessionSlot?: number;
   LocalHost: string;
   LocalPort: number;
@@ -39,6 +33,7 @@ export interface NetworkSettings {
   udp_buffer_bytes?: number;
   udp_idle_timeout_seconds?: number;
   path_probe_interval_seconds?: number;
+  enable_quic?: boolean;
   sctp_receive_buffer_bytes?: number;
   sctp_min_cwnd_bytes?: number;
   sctp_cwnd_ca_step_bytes?: number;
@@ -66,7 +61,7 @@ export interface DashboardStatus {
   unbound_device: string;
   share_id: string;
   custom_code: string;
-  session_mode: 'auto' | 'manual' | string;
+  session_mode: "auto" | "manual" | string;
   sessions: number;
   allow_lan: boolean;
   allowed_ports: number[] | null;
@@ -101,7 +96,7 @@ export interface ConfigPayload {
   platform: number;
   allow_lan: boolean;
   allowed_ports: number[] | null;
-  session_mode: 'auto' | 'manual' | string;
+  session_mode: "auto" | "manual" | string;
   sessions: number;
   custom_code: string;
   share_id: string;
@@ -116,8 +111,8 @@ export interface ConfigPayload {
   has_jwt: boolean;
 }
 
-export type TunnelKind = 'serve' | 'connect' | 'share_serve' | 'share_join';
-export type TunnelStatus = 'starting' | 'running' | 'reconnecting' | 'stopped' | 'error';
+export type TunnelKind = "serve" | "connect" | "share_serve" | "share_join";
+export type TunnelStatus = "starting" | "running" | "reconnecting" | "stopped" | "error";
 
 interface SCTPStats {
   congestion_window_bytes: number;
@@ -128,6 +123,13 @@ interface SCTPStats {
 
 interface SessionTelemetry {
   id: string;
+  tcp_protocol?: "sctp" | "quic";
+  quic?: {
+    bytes_sent: number;
+    bytes_received: number;
+    packets_lost: number;
+    smoothed_rtt_ms: number;
+  };
   probe?: { samples: number; timeouts: number; last_rtt_ms?: number };
   slot?: number;
   ice?: {
@@ -147,6 +149,7 @@ interface SessionTelemetry {
 }
 
 export interface ManagedTunnel {
+  official?: boolean;
   id: string;
   kind: TunnelKind;
   label: string;
@@ -167,7 +170,7 @@ export interface ManagedTunnel {
   started_at: string;
   last_error?: string;
   restarts: number;
-  path_mode?: 'direct' | 'relay' | string;
+  path_mode?: "direct" | "relay" | string;
   rtt_ms?: number;
   sctp?: SCTPStats;
   session_stats?: SessionTelemetry[];
@@ -184,6 +187,7 @@ export interface ManagedTunnel {
 }
 
 export interface StartTunnelRequest {
+  official?: boolean;
   kind: TunnelKind;
   label?: string;
   device_id?: string;
@@ -196,7 +200,7 @@ export interface StartTunnelRequest {
   use_account?: boolean;
   publish_url?: string;
   publish_secret?: string;
-  transport?: 'auto' | 'relay';
+  transport?: "auto" | "relay";
   p2p_timeout_seconds?: number;
   sessions?: string;
   allow_lan?: boolean;
@@ -209,7 +213,7 @@ export interface StartTunnelRequest {
 
 export interface QRLoginStatus {
   active: boolean;
-  status: 'idle' | 'pending' | 'scanned' | 'confirmed' | 'expired' | 'error';
+  status: "idle" | "pending" | "scanned" | "confirmed" | "expired" | "error";
   qrcode_url?: string;
   user_id?: string;
   nickname?: string;
@@ -220,7 +224,7 @@ export interface QRLoginStatus {
 export interface LogEntry {
   id: number;
   timestamp: string;
-  level: 'DEBUG' | 'INFO' | 'WARN' | 'ERROR' | string;
+  level: "DEBUG" | "INFO" | "WARN" | "ERROR" | string;
   message: string;
 }
 
@@ -232,7 +236,7 @@ export interface BackendNode {
 }
 
 export interface BackendProbeResult {
-  state: 'checking' | 'online' | 'unauthorized' | 'offline';
+  state: "checking" | "online" | "unauthorized" | "offline";
   latencyMs?: number;
   hostname?: string;
   version?: string;
