@@ -31,7 +31,6 @@ doc/
 workspace/
 dist/
 web/
-build/quic/
 tools/perf/
 cmd/tmpcontrolid/
 trial-*.json
