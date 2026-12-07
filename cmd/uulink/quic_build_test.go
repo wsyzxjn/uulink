@@ -14,7 +14,10 @@ import (
 )
 
 func TestUnsupportedQUICStopsBeforeTunnelStartup(t *testing.T) {
-	cfg := &auth.Config{ClientID: "test-client", Network: settings.Network{EnableQUIC: true}}
+	if err := peer.ValidateTCPProtocol(nil, false); err != nil {
+		t.Fatalf("omitted enable_quic should default to SCTP on non-QUIC builds: %v", err)
+	}
+	cfg := &auth.Config{ClientID: "test-client", Network: settings.Network{EnableQUIC: settings.BoolPtr(true)}}
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := auth.SaveConfigFile(path, cfg); err != nil {
 		t.Fatal(err)
@@ -31,7 +34,7 @@ func TestUnsupportedQUICStopsBeforeTunnelStartup(t *testing.T) {
 	if _, err := server.startTunnel(startTunnelRequest{Kind: "share_serve"}); !errors.Is(err, peer.ErrQUICUnavailable) || len(server.tunnels) != 0 {
 		t.Fatalf("API must reject before scheduling a room: %v", err)
 	}
-	if err := peer.ValidateTCPProtocol(true, true); err != nil {
+	if err := peer.ValidateTCPProtocol(settings.BoolPtr(true), true); err != nil {
 		t.Fatalf("official SCTP mapping should still be available: %v", err)
 	}
 }

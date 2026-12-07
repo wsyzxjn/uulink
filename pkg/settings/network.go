@@ -23,7 +23,7 @@ type Network struct {
 	UDPBufferBytes           int      `json:"udp_buffer_bytes,omitempty"`
 	UDPIdleTimeoutSeconds    int      `json:"udp_idle_timeout_seconds,omitempty"`
 	PathProbeIntervalSeconds int      `json:"path_probe_interval_seconds,omitempty"`
-	EnableQUIC               bool     `json:"enable_quic,omitempty"`
+	EnableQUIC               *bool    `json:"enable_quic,omitempty"`
 	SCTPReceiveBufferBytes   int      `json:"sctp_receive_buffer_bytes,omitempty"`
 	SCTPMinCwndBytes         int      `json:"sctp_min_cwnd_bytes,omitempty"`
 	SCTPCwndCAStepBytes      int      `json:"sctp_cwnd_ca_step_bytes,omitempty"`
@@ -70,6 +70,10 @@ func (n Network) Resolve() (Network, error) {
 	if n.STUNServers != nil {
 		n.STUNServers = append([]string{}, n.STUNServers...)
 	}
+	if n.EnableQUIC != nil {
+		v := *n.EnableQUIC
+		n.EnableQUIC = &v
+	}
 	for _, server := range n.STUNServers {
 		u, err := stun.ParseURI(server)
 		if err != nil || (u.Scheme != stun.SchemeTypeSTUN && u.Scheme != stun.SchemeTypeSTUNS) {
@@ -84,6 +88,18 @@ func (n Network) Resolve() (Network, error) {
 // doing so turns automatic discovery into an explicit override after a save.
 func DefaultSTUNServers() []string {
 	return []string{"stun:61.174.14.99:2580", "stun:61.153.100.69:2480", "stun:61.153.100.70:2480"}
+}
+
+// BoolPtr returns a pointer to v for optional tri-state boolean settings.
+func BoolPtr(v bool) *bool { return &v }
+
+// QUICEnabled reports whether QUIC TCP forwarding is enabled, falling back to
+// defaultEnabled when EnableQUIC is omitted/nil.
+func (n Network) QUICEnabled(defaultEnabled bool) bool {
+	if n.EnableQUIC != nil {
+		return *n.EnableQUIC
+	}
+	return defaultEnabled
 }
 
 // Defaults returns the validated compatibility defaults for library callers.

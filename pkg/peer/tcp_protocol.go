@@ -7,17 +7,22 @@ import (
 
 	"github.com/pion/datachannel"
 	"github.com/pion/webrtc/v4"
+	"github.com/wsyzxjn/uulink/pkg/settings"
 )
 
 const quicAttribute = "a=x-uulink-tcp:quic/1"
 
 var ErrQUICUnavailable = errors.New("network.enable_quic requires a QUIC build (python3 build/quic/go.py build -o uulink ./cmd/uulink)")
 
-func ValidateTCPProtocol(enableQUIC, official bool) error {
-	if enableQUIC && !official && !quicAvailable {
+func ValidateTCPProtocol(enableQUIC *bool, official bool) error {
+	if enableQUIC != nil && *enableQUIC && !official && !quicAvailable {
 		return ErrQUICUnavailable
 	}
 	return nil
+}
+
+func useQUIC(network settings.Network, official bool) bool {
+	return !official && network.QUICEnabled(quicAvailable)
 }
 
 type quicTCP interface {

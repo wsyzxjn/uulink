@@ -12,6 +12,7 @@ import (
 
 	"github.com/wsyzxjn/uulink/pkg/auth"
 	"github.com/wsyzxjn/uulink/pkg/logging"
+	"github.com/wsyzxjn/uulink/pkg/settings"
 )
 
 func TestPrimaryShareCanBeCopiedBeforeForwarding(t *testing.T) {
@@ -106,12 +107,13 @@ func TestDashboardServerAPI(t *testing.T) {
 
 	for _, update := range []struct {
 		network string
-		quic    bool
+		quic    *bool
 		probe   int
 	}{
-		{`{"enable_quic":true,"path_probe_interval_seconds":7}`, true, 7},
-		{`{"enable_quic":false}`, false, 7},
-		{`{"path_probe_interval_seconds":0}`, false, 0},
+		{`{"enable_quic":true,"path_probe_interval_seconds":7}`, settings.BoolPtr(true), 7},
+		{`{"enable_quic":false}`, settings.BoolPtr(false), 7},
+		{`{"path_probe_interval_seconds":0}`, settings.BoolPtr(false), 0},
+		{`{"enable_quic":null}`, nil, 0},
 	} {
 		rec = httptest.NewRecorder()
 		handler.ServeHTTP(rec, authReq(http.MethodPut, "/api/config", bytes.NewBufferString(`{"network":`+update.network+`}`)))
@@ -119,7 +121,9 @@ func TestDashboardServerAPI(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if rec.Code != http.StatusOK || saved.Network.EnableQUIC != update.quic || saved.Network.PathProbeIntervalSeconds != update.probe ||
+		quicMatch := (saved.Network.EnableQUIC == nil && update.quic == nil) ||
+			(saved.Network.EnableQUIC != nil && update.quic != nil && *saved.Network.EnableQUIC == *update.quic)
+		if rec.Code != http.StatusOK || !quicMatch || saved.Network.PathProbeIntervalSeconds != update.probe ||
 			saved.Hostname != "studio-mac" || len(saved.Mappings) != 2 || len(saved.AllowedPorts) != 3 {
 			t.Fatalf("sparse network update %s was not persisted independently (HTTP %d)", update.network, rec.Code)
 		}

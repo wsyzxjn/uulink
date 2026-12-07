@@ -16,6 +16,7 @@ import (
 	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
 	"github.com/pion/webrtc/v4"
 	"github.com/quic-go/quic-go"
+	"github.com/wsyzxjn/uulink/pkg/settings"
 )
 
 const quicServerName = "uulink.invalid"
@@ -45,7 +46,7 @@ type quicSession struct {
 	transport *quic.Transport
 }
 
-func connectQUIC(ctx context.Context, dtls *webrtc.DTLSTransport, cert *tls.Certificate, dial bool, keepAliveSeconds int) (quicTCP, error) {
+func connectQUIC(ctx context.Context, dtls *webrtc.DTLSTransport, cert *tls.Certificate, dial bool, network settings.Network) (quicTCP, error) {
 	peerCert, err := x509.ParseCertificate(dtls.GetRemoteCertificate())
 	if err != nil {
 		return nil, err
@@ -61,13 +62,28 @@ func connectQUIC(ctx context.Context, dtls *webrtc.DTLSTransport, cert *tls.Cert
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		ServerName:   quicServerName,
 	}
-	endpoint, err := dtls.ICETransport().OpenQUICEndpoint()
+	endpoint, err := dtls.ICETransport().OpenQUICEndpoint(network.UDPBufferBytes)
 	if err != nil {
 		return nil, err
 	}
 	packets := icePackets{Conn: endpoint, remote: endpoint.RemoteAddr()}
 	side := &quicSession{transport: &quic.Transport{Conn: packets}}
-	config := &quic.Config{KeepAlivePeriod: time.Duration(keepAliveSeconds) * time.Second}
+	keepAlive := time.Duration(network.KeepAliveSeconds) * time.Second
+	maxIdle := max(30*time.Second, 3*keepAlive)
+	baseWindow := uint64(max(4<<20, network.SCTPReceiveBufferBytes))
+	maxStreamWindow := min(uint64(32<<20), max(uint64(16<<20), baseWindow*2))
+	maxConnWindow := min(uint64(64<<20), max(uint64(32<<20), baseWindow*4))
+	config := &quic.Config{
+		KeepAlivePeriod:                keepAlive,
+		MaxIdleTimeout:                 maxIdle,
+		InitialStreamReceiveWindow:     min(baseWindow, maxStreamWindow),
+		MaxStreamReceiveWindow:         maxStreamWindow,
+		InitialConnectionReceiveWindow: min(baseWindow*2, maxConnWindow),
+		MaxConnectionReceiveWindow:     maxConnWindow,
+		MaxIncomingStreams:             4096,
+		InitialPacketSize:              1280,
+		DisablePathMTUDiscovery:        true,
+	}
 	if dial {
 		side.conn, err = side.transport.Dial(ctx, packets.remote, secure, config)
 	} else {

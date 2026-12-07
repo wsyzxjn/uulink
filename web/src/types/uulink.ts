@@ -33,7 +33,7 @@ export interface NetworkSettings {
   udp_buffer_bytes?: number;
   udp_idle_timeout_seconds?: number;
   path_probe_interval_seconds?: number;
-  enable_quic?: boolean;
+  enable_quic?: boolean | null;
   sctp_receive_buffer_bytes?: number;
   sctp_min_cwnd_bytes?: number;
   sctp_cwnd_ca_step_bytes?: number;

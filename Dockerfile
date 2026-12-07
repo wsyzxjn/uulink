@@ -7,6 +7,8 @@
 # multi-arch CI build fast.
 FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
 
+RUN apk add --no-cache python3
+
 WORKDIR /src
 
 # Download modules first so the layer is reused whenever only sources change.
@@ -28,7 +30,7 @@ ARG DEFAULT_CONFIG_URL=""
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" \
-    go build -trimpath \
+    python3 build/quic/go.py build -trimpath \
         -ldflags "-s -w -X main.Version=${VERSION} -X main.GitCommit=${GIT_COMMIT} -X main.BuildDate=${BUILD_DATE} -X main.DefaultConfigURL=${DEFAULT_CONFIG_URL}" \
         -o /out/uulink ./cmd/uulink
 

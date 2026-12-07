@@ -374,7 +374,7 @@ func testSymmetricTunnel(t *testing.T, official, controllerQUIC, controlledQUIC 
 	controlled, err := NewControlled(&Config{
 		Official: servingChannels,
 		Signal:   controlledSignal,
-		Network:  settings.Network{EnableQUIC: controlledQUIC},
+		Network:  settings.Network{EnableQUIC: settings.BoolPtr(controlledQUIC)},
 	})
 	if err != nil {
 		t.Fatalf("new controlled: %v", err)
@@ -391,7 +391,7 @@ func testSymmetricTunnel(t *testing.T, official, controllerQUIC, controlledQUIC 
 		Official:    joiningChannels,
 		Signal:      controllerSignal,
 		VersionName: "5.2.1",
-		Network:     settings.Network{EnableQUIC: controllerQUIC},
+		Network:     settings.Network{EnableQUIC: settings.BoolPtr(controllerQUIC)},
 		DeviceID:    "controller-device",
 	})
 	if err != nil {

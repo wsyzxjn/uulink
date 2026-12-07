@@ -1,0 +1,686 @@
+package congestion
+
+import (
+	"math"
+	"time"
+
+	"github.com/quic-go/quic-go/internal/monotime"
+	"github.com/quic-go/quic-go/internal/protocol"
+	"github.com/quic-go/quic-go/internal/utils"
+	"github.com/quic-go/quic-go/qlogwriter"
+)
+
+type bbrMode int
+
+const (
+	bbrStartup bbrMode = iota
+	bbrDrain
+	bbrProbeBW
+	bbrProbeRTT
+)
+
+const (
+	bbrHighGain          = 2.885 // 2 / ln(2): true 2x/RTT startup growth despite 1-RTT sample lag
+	bbrDrainGain         = 1.0 / bbrHighGain
+	bbrCwndGain          = 2.0
+	bbrStartupCwndGain   = 2.5
+	bbrBwWindowRounds    = 10
+	bbrMinRTTExpiry      = 10 * time.Second
+	bbrProbeRTTDuration  = 200 * time.Millisecond
+	bbrMinCwndPackets    = 4
+	bbrInitialCwndPkts   = 64
+	bbrFullBwThreshold   = 1.25
+	bbrFullBwRounds      = 3
+	bbrMinRTTFloor        = 100 * time.Microsecond
+	bbrStartupLossRatio   = 0.05 // BBRv2-style startup exit on ISP/policer loss wall
+	bbrStartupLossMinPkts = 12
+	bbrSevereLossRatio    = 0.08 // steady-state policer backoff threshold (tolerates normal <5% WAN loss)
+	bbrSevereLossMinPkts  = 12
+)
+
+var bbrPacingGainCycle = [8]float64{1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0}
+
+// windowedMax tracks the maximum bandwidth over a sliding window of RTT rounds
+// using Kathleen Nichols' 3-sample algorithm (zero allocations).
+type windowedMax struct {
+	window uint64
+	s      [3]struct {
+		val   Bandwidth
+		round uint64
+	}
+}
+
+func (w *windowedMax) Reset(val Bandwidth, round uint64) {
+	for i := range w.s {
+		w.s[i].val = val
+		w.s[i].round = round
+	}
+}
+
+func (w *windowedMax) Get() Bandwidth {
+	return w.s[0].val
+}
+
+func (w *windowedMax) Update(val Bandwidth, round uint64) {
+	if w.s[0].val == 0 || val >= w.s[0].val || round-w.s[2].round > w.window {
+		w.Reset(val, round)
+		return
+	}
+	if val >= w.s[1].val {
+		w.s[1].val, w.s[1].round = val, round
+		w.s[2] = w.s[1]
+	} else if val >= w.s[2].val {
+		w.s[2].val, w.s[2].round = val, round
+	}
+
+	dt := round - w.s[0].round
+	if dt > w.window {
+		w.s[0] = w.s[1]
+		w.s[1] = w.s[2]
+		w.s[2].val, w.s[2].round = val, round
+		if round-w.s[0].round > w.window {
+			w.s[0] = w.s[1]
+			w.s[1] = w.s[2]
+		}
+	} else if w.s[1].round == w.s[0].round && dt > w.window/4 {
+		w.s[2].val, w.s[2].round = val, round
+		w.s[1] = w.s[2]
+	} else if w.s[2].round == w.s[1].round && dt > w.window/2 {
+		w.s[2].val, w.s[2].round = val, round
+	}
+}
+
+type bbrPacketInfo struct {
+	sentTime            monotime.Time
+	firstSentTime       monotime.Time
+	deliveredAtSend     protocol.ByteCount
+	deliveredTimeAtSend monotime.Time
+	appLimited          bool
+}
+
+type bbrPacer struct {
+	budgetAtLastSent protocol.ByteCount
+	maxDatagramSize  protocol.ByteCount
+	lastSentTime     monotime.Time
+	rateBytesPerSec  func() uint64
+}
+
+func newBBRPacer(mds protocol.ByteCount, rateFn func() uint64) *bbrPacer {
+	p := &bbrPacer{
+		maxDatagramSize: mds,
+		rateBytesPerSec: rateFn,
+	}
+	p.budgetAtLastSent = p.maxBurstSize()
+	return p
+}
+
+func (p *bbrPacer) maxBurstSize() protocol.ByteCount {
+	bw := p.rateBytesPerSec()
+	minBurst := maxBurstSizePackets * p.maxDatagramSize
+	if bw == 0 {
+		return minBurst
+	}
+	windowNs := uint64((protocol.MinPacingDelay + protocol.TimerGranularity).Nanoseconds())
+	var scaled protocol.ByteCount
+	if windowNs > math.MaxUint64/bw {
+		scaled = minBurst
+	} else {
+		scaled = protocol.ByteCount(bw * windowNs / 1e9)
+	}
+	return max(scaled, minBurst)
+}
+
+func (p *bbrPacer) Budget(now monotime.Time) protocol.ByteCount {
+	if p.lastSentTime.IsZero() {
+		return p.maxBurstSize()
+	}
+	delta := now.Sub(p.lastSentTime)
+	bw := p.rateBytesPerSec()
+	if bw == 0 {
+		return p.maxBurstSize()
+	}
+	var added protocol.ByteCount
+	if delta > 0 {
+		ns := uint64(delta.Nanoseconds())
+		if ns > math.MaxUint64/bw {
+			added = p.maxBurstSize()
+		} else {
+			added = protocol.ByteCount(bw * ns / 1e9)
+		}
+	}
+	budget := p.budgetAtLastSent + added
+	if added > 0 && budget < p.budgetAtLastSent {
+		budget = protocol.MaxByteCount
+	}
+	return min(p.maxBurstSize(), budget)
+}
+
+func (p *bbrPacer) SentPacket(sendTime monotime.Time, size protocol.ByteCount) {
+	budget := p.Budget(sendTime)
+	if size >= budget {
+		p.budgetAtLastSent = 0
+	} else {
+		p.budgetAtLastSent = budget - size
+	}
+	p.lastSentTime = sendTime
+}
+
+func (p *bbrPacer) TimeUntilSend() monotime.Time {
+	if p.budgetAtLastSent >= p.maxDatagramSize {
+		return 0
+	}
+	bw := p.rateBytesPerSec()
+	if bw == 0 {
+		return 0
+	}
+	diff := 1e9 * uint64(p.maxDatagramSize-p.budgetAtLastSent)
+	d := diff / bw
+	if diff%bw > 0 {
+		d++
+	}
+	return p.lastSentTime.Add(max(protocol.MinPacingDelay, time.Duration(d)*time.Nanosecond))
+}
+
+func (p *bbrPacer) SetMaxDatagramSize(s protocol.ByteCount) {
+	p.maxDatagramSize = s
+}
+
+type bbrSender struct {
+	clock     Clock
+	rttStats  *utils.RTTStats
+	connStats *utils.ConnectionStats
+	pacer     *bbrPacer
+
+	maxDatagramSize protocol.ByteCount
+	cwnd            protocol.ByteCount
+	mode            bbrMode
+	pacingGain      float64
+	cwndGain        float64
+
+	// Delivery rate sampling state.
+	sent               map[protocol.PacketNumber]bbrPacketInfo
+	largestSent        protocol.PacketNumber
+	largestAcked       protocol.PacketNumber
+	totalDelivered     protocol.ByteCount
+	totalDeliveredTime monotime.Time
+	firstSentTime      monotime.Time
+	appLimitedUntil    protocol.PacketNumber
+
+	// RTT round and bandwidth filter state.
+	roundCount      uint64
+	currentRoundEnd protocol.PacketNumber
+	maxBw           windowedMax
+
+	// Startup full-bandwidth detection.
+	filledPipe  bool
+	fullBw      Bandwidth
+	fullBwCount int
+
+	// ProbeBW cycle state.
+	cycleIndex     int
+	cycleStartTime monotime.Time
+	lossInCycle    bool
+
+	// Per-round loss tracking for severe congestion guard.
+	roundAckedPkts uint64
+	roundLostPkts  uint64
+
+	// MinRTT / ProbeRTT state.
+	minRTT           time.Duration
+	minRTTStamp      monotime.Time
+	probeRTTDoneTime monotime.Time
+	probeRTTRoundHit bool
+	priorCwnd        protocol.ByteCount
+}
+
+var (
+	_ SendAlgorithm               = &bbrSender{}
+	_ SendAlgorithmWithDebugInfos = &bbrSender{}
+)
+
+// NewBBRSender creates a BBRv1 congestion controller for high-BDP WAN/relay links.
+func NewBBRSender(
+	clock Clock,
+	rttStats *utils.RTTStats,
+	connStats *utils.ConnectionStats,
+	initialMaxDatagramSize protocol.ByteCount,
+	_ bool,
+	_ qlogwriter.Recorder,
+) SendAlgorithmWithDebugInfos {
+	if initialMaxDatagramSize == 0 {
+		initialMaxDatagramSize = initialMaxDatagramSizeFallback()
+	}
+	b := &bbrSender{
+		clock:           clock,
+		rttStats:        rttStats,
+		connStats:       connStats,
+		maxDatagramSize: initialMaxDatagramSize,
+		cwnd:            bbrInitialCwndPkts * initialMaxDatagramSize,
+		mode:            bbrStartup,
+		pacingGain:      bbrHighGain,
+		cwndGain:        bbrStartupCwndGain,
+		sent:            make(map[protocol.PacketNumber]bbrPacketInfo, 256),
+		largestSent:     protocol.InvalidPacketNumber,
+		largestAcked:    protocol.InvalidPacketNumber,
+		appLimitedUntil: protocol.InvalidPacketNumber,
+		currentRoundEnd: protocol.InvalidPacketNumber,
+		maxBw:           windowedMax{window: bbrBwWindowRounds},
+	}
+	b.pacer = newBBRPacer(initialMaxDatagramSize, b.pacingBytesPerSec)
+	return b
+}
+
+func initialMaxDatagramSizeFallback() protocol.ByteCount {
+	return protocol.ByteCount(protocol.InitialPacketSize)
+}
+
+func (b *bbrSender) minCwnd() protocol.ByteCount {
+	return bbrMinCwndPackets * b.maxDatagramSize
+}
+
+func (b *bbrSender) maxCwnd() protocol.ByteCount {
+	return protocol.MaxCongestionWindowPackets * b.maxDatagramSize
+}
+
+func (b *bbrSender) effectiveRTT() time.Duration {
+	rtt := b.minRTT
+	if rtt <= 0 {
+		rtt = b.rttStats.MinRTT()
+	}
+	if rtt <= 0 {
+		rtt = b.rttStats.SmoothedRTT()
+	}
+	if rtt <= 0 {
+		rtt = 100 * time.Millisecond
+	}
+	if rtt < bbrMinRTTFloor {
+		rtt = bbrMinRTTFloor
+	}
+	return rtt
+}
+
+func (b *bbrSender) pacingBytesPerSec() uint64 {
+	bw := b.maxBw.Get()
+	rtt := b.effectiveRTT().Seconds()
+	cwndRate := float64(b.cwnd) / rtt * b.pacingGain
+	var bytesPerSec float64
+	if bw > 0 {
+		bytesPerSec = float64(bw) / float64(BytesPerSecond) * b.pacingGain
+		if !b.filledPipe && cwndRate > bytesPerSec {
+			bytesPerSec = cwndRate
+		}
+	} else {
+		bytesPerSec = cwndRate
+	}
+	// Slight safety floor so we never stall pacing to 0.
+	const minRate = 64 * 1024 // 64 KiB/s
+	if bytesPerSec < minRate {
+		bytesPerSec = minRate
+	}
+	if bytesPerSec > float64(math.MaxUint64/2) {
+		return math.MaxUint64 / 2
+	}
+	return uint64(bytesPerSec)
+}
+
+func (b *bbrSender) targetBDP() protocol.ByteCount {
+	bw := b.maxBw.Get()
+	if bw == 0 {
+		return b.cwnd
+	}
+	rtt := b.effectiveRTT()
+	bdp := float64(bw) / float64(BytesPerSecond) * rtt.Seconds()
+	if bdp > float64(b.maxCwnd()) {
+		return b.maxCwnd()
+	}
+	return protocol.ByteCount(bdp)
+}
+
+func (b *bbrSender) targetCwnd(gain float64) protocol.ByteCount {
+	bdp := b.targetBDP()
+	w := protocol.ByteCount(float64(bdp)*gain) + 3*b.maxDatagramSize
+	if w < b.minCwnd() {
+		w = b.minCwnd()
+	}
+	if w > b.maxCwnd() {
+		w = b.maxCwnd()
+	}
+	return w
+}
+
+func (b *bbrSender) TimeUntilSend(_ protocol.ByteCount) monotime.Time {
+	return b.pacer.TimeUntilSend()
+}
+
+func (b *bbrSender) HasPacingBudget(now monotime.Time) bool {
+	return b.pacer.Budget(now) >= b.maxDatagramSize
+}
+
+func (b *bbrSender) CanSend(bytesInFlight protocol.ByteCount) bool {
+	return bytesInFlight < b.cwnd
+}
+
+func (b *bbrSender) GetCongestionWindow() protocol.ByteCount {
+	return b.cwnd
+}
+
+func (b *bbrSender) InSlowStart() bool {
+	return b.mode == bbrStartup
+}
+
+func (b *bbrSender) InRecovery() bool {
+	return false
+}
+
+func (b *bbrSender) MaybeExitSlowStart() {}
+
+func (b *bbrSender) OnPacketSent(
+	sentTime monotime.Time,
+	bytesInFlight protocol.ByteCount,
+	packetNumber protocol.PacketNumber,
+	bytes protocol.ByteCount,
+	isRetransmittable bool,
+) {
+	b.pacer.SentPacket(sentTime, bytes)
+	if !isRetransmittable {
+		return
+	}
+	if b.largestSent == protocol.InvalidPacketNumber || packetNumber > b.largestSent {
+		b.largestSent = packetNumber
+	}
+	if bytesInFlight == 0 {
+		b.firstSentTime = sentTime
+		b.totalDeliveredTime = sentTime
+	}
+	if bytesInFlight+bytes < b.cwnd/2 {
+		b.appLimitedUntil = b.largestSent
+	}
+	appLimited := b.appLimitedUntil != protocol.InvalidPacketNumber
+	b.sent[packetNumber] = bbrPacketInfo{
+		sentTime:            sentTime,
+		firstSentTime:       b.firstSentTime,
+		deliveredAtSend:     b.totalDelivered,
+		deliveredTimeAtSend: b.totalDeliveredTime,
+		appLimited:          appLimited,
+	}
+}
+
+func (b *bbrSender) OnPacketAcked(
+	ackedPacketNumber protocol.PacketNumber,
+	ackedBytes protocol.ByteCount,
+	priorInFlight protocol.ByteCount,
+	eventTime monotime.Time,
+) {
+	b.totalDelivered += ackedBytes
+	b.totalDeliveredTime = eventTime
+	b.roundAckedPkts++
+
+	if b.largestAcked == protocol.InvalidPacketNumber || ackedPacketNumber > b.largestAcked {
+		b.largestAcked = ackedPacketNumber
+	}
+	if b.appLimitedUntil != protocol.InvalidPacketNumber && ackedPacketNumber >= b.appLimitedUntil {
+		b.appLimitedUntil = protocol.InvalidPacketNumber
+	}
+
+	info, ok := b.sent[ackedPacketNumber]
+	if ok {
+		delete(b.sent, ackedPacketNumber)
+		b.firstSentTime = info.sentTime
+	}
+
+	// Track RTT rounds.
+	roundStart := false
+	if b.currentRoundEnd == protocol.InvalidPacketNumber || ackedPacketNumber >= b.currentRoundEnd {
+		b.roundCount++
+		b.currentRoundEnd = b.largestSent
+		roundStart = true
+	}
+
+	// Delivery rate sample.
+	sampleAppLimited := info.appLimited || b.appLimitedUntil != protocol.InvalidPacketNumber || priorInFlight < b.cwnd/2
+	if ok {
+		delivered := b.totalDelivered - info.deliveredAtSend
+		sendElapsed := info.sentTime.Sub(info.firstSentTime)
+		ackElapsed := eventTime.Sub(info.deliveredTimeAtSend)
+		interval := max(sendElapsed, ackElapsed)
+		minInterval := bbrMinRTTFloor
+		if b.minRTT > 0 && b.minRTT/4 > minInterval {
+			minInterval = b.minRTT / 4
+		}
+		if interval >= minInterval && delivered > 0 {
+			sample := BandwidthFromDelta(delivered, interval)
+			if !info.appLimited {
+				b.maxBw.Update(sample, b.roundCount)
+			} else if delivered >= 4*b.maxDatagramSize && sample > b.maxBw.Get() {
+				b.maxBw.Update(sample, b.roundCount)
+			}
+		}
+	}
+
+	// Update minRTT tracking.
+	latestRTT := b.rttStats.LatestRTT()
+	if latestRTT <= 0 {
+		latestRTT = b.rttStats.SmoothedRTT()
+	}
+	if latestRTT > 0 {
+		if latestRTT < bbrMinRTTFloor {
+			latestRTT = bbrMinRTTFloor
+		}
+		rttExpired := !b.minRTTStamp.IsZero() && eventTime.Sub(b.minRTTStamp) > bbrMinRTTExpiry
+		if b.minRTT == 0 || latestRTT <= b.minRTT || rttExpired {
+			b.minRTT = latestRTT
+			b.minRTTStamp = eventTime
+		}
+		if b.mode != bbrProbeRTT && rttExpired && b.filledPipe {
+			b.enterProbeRTT(eventTime)
+		}
+	}
+
+	// Severe congestion guard at round boundary (catches hard ISP/TURN policers
+	// without reacting to isolated <5% WAN random packet loss).
+	if roundStart {
+		totalRoundPkts := b.roundAckedPkts + b.roundLostPkts
+		if b.roundLostPkts >= bbrSevereLossMinPkts && totalRoundPkts > 0 &&
+			float64(b.roundLostPkts)/float64(totalRoundPkts) >= bbrSevereLossRatio {
+			if cur := b.maxBw.Get(); cur > 0 {
+				b.maxBw.Reset(Bandwidth(float64(cur)*0.85), b.roundCount)
+			}
+			b.cwnd = min(b.cwnd, b.targetCwnd(1.25))
+		}
+		b.roundAckedPkts = 0
+		b.roundLostPkts = 0
+		b.pruneSentMap()
+	}
+
+	// State machine transitions.
+	switch b.mode {
+	case bbrStartup:
+		if roundStart {
+			b.checkFullBwReached(sampleAppLimited)
+		}
+		if b.filledPipe {
+			b.mode = bbrDrain
+			b.pacingGain = bbrDrainGain
+			b.cwndGain = bbrStartupCwndGain
+		}
+	case bbrDrain:
+		if priorInFlight <= b.targetBDP() {
+			b.enterProbeBW(eventTime)
+		}
+	case bbrProbeBW:
+		b.updateProbeBWCycle(eventTime, priorInFlight)
+	case bbrProbeRTT:
+		if b.probeRTTDoneTime.IsZero() {
+			if priorInFlight <= b.minCwnd()+b.maxDatagramSize {
+				b.probeRTTDoneTime = eventTime.Add(bbrProbeRTTDuration)
+				b.probeRTTRoundHit = false
+			}
+		} else {
+			if roundStart {
+				b.probeRTTRoundHit = true
+			}
+			if b.probeRTTRoundHit && !eventTime.Before(b.probeRTTDoneTime) {
+				b.minRTTStamp = eventTime
+				b.cwnd = max(b.cwnd, b.priorCwnd)
+				if b.filledPipe {
+					b.enterProbeBW(eventTime)
+				} else {
+					b.mode = bbrStartup
+					b.pacingGain = bbrHighGain
+					b.cwndGain = bbrStartupCwndGain
+				}
+			}
+		}
+	}
+
+	b.updateCwnd(ackedBytes)
+}
+
+func (b *bbrSender) checkFullBwReached(appLimited bool) {
+	if b.filledPipe || appLimited {
+		return
+	}
+	bw := b.maxBw.Get()
+	if bw == 0 {
+		return
+	}
+	if float64(bw) >= float64(b.fullBw)*bbrFullBwThreshold {
+		b.fullBw = bw
+		b.fullBwCount = 0
+		return
+	}
+	b.fullBwCount++
+	if b.fullBwCount >= bbrFullBwRounds {
+		b.filledPipe = true
+	}
+}
+
+func (b *bbrSender) enterProbeBW(now monotime.Time) {
+	b.mode = bbrProbeBW
+	b.cwndGain = bbrCwndGain
+	b.cycleIndex = 0
+	b.cycleStartTime = now
+	b.lossInCycle = false
+	b.pacingGain = bbrPacingGainCycle[b.cycleIndex]
+}
+
+func (b *bbrSender) updateProbeBWCycle(now monotime.Time, priorInFlight protocol.ByteCount) {
+	if b.cycleStartTime.IsZero() {
+		b.cycleStartTime = now
+		return
+	}
+	elapsed := now.Sub(b.cycleStartTime)
+	cycleDur := max(b.effectiveRTT(), 10*time.Millisecond)
+	advance := elapsed >= cycleDur
+	if !advance {
+		if b.pacingGain > 1.0 && (b.lossInCycle || priorInFlight >= b.targetCwnd(b.pacingGain)) {
+			advance = true
+		} else if b.pacingGain < 1.0 && priorInFlight <= b.targetBDP() {
+			advance = true
+		}
+	}
+	if advance {
+		b.cycleIndex = (b.cycleIndex + 1) % len(bbrPacingGainCycle)
+		b.cycleStartTime = now
+		b.lossInCycle = false
+		b.pacingGain = bbrPacingGainCycle[b.cycleIndex]
+	}
+}
+
+func (b *bbrSender) enterProbeRTT(now monotime.Time) {
+	b.priorCwnd = b.cwnd
+	b.mode = bbrProbeRTT
+	b.pacingGain = 1.0
+	b.cwndGain = 1.0
+	b.probeRTTDoneTime = 0
+	b.probeRTTRoundHit = false
+	b.cwnd = b.minCwnd()
+	_ = now
+}
+
+func (b *bbrSender) updateCwnd(ackedBytes protocol.ByteCount) {
+	if b.mode == bbrProbeRTT {
+		b.cwnd = b.minCwnd()
+		return
+	}
+	if b.mode == bbrStartup {
+		if b.maxBw.Get() == 0 {
+			b.cwnd = min(b.maxCwnd(), b.cwnd+ackedBytes)
+			return
+		}
+		target := max(bbrInitialCwndPkts*b.maxDatagramSize, b.targetCwnd(b.cwndGain))
+		b.cwnd = min(b.maxCwnd(), min(b.cwnd+ackedBytes, target))
+		return
+	}
+	target := b.targetCwnd(b.cwndGain)
+	if b.filledPipe {
+		b.cwnd = min(b.cwnd+ackedBytes, target)
+		if b.cwnd < target && target-b.cwnd > 4*b.maxDatagramSize {
+			b.cwnd = target
+		}
+	} else if b.cwnd < target || b.totalDelivered < bbrInitialCwndPkts*b.maxDatagramSize {
+		b.cwnd += ackedBytes
+	}
+	if b.cwnd < b.minCwnd() {
+		b.cwnd = b.minCwnd()
+	}
+	if b.cwnd > b.maxCwnd() {
+		b.cwnd = b.maxCwnd()
+	}
+}
+
+func (b *bbrSender) pruneSentMap() {
+	if len(b.sent) <= 4096 || b.largestAcked == protocol.InvalidPacketNumber {
+		return
+	}
+	const keepWindow = 8192
+	if b.largestAcked <= keepWindow {
+		return
+	}
+	cutoff := b.largestAcked - keepWindow
+	for pn := range b.sent {
+		if pn < cutoff {
+			delete(b.sent, pn)
+		}
+	}
+}
+
+func (b *bbrSender) OnCongestionEvent(packetNumber protocol.PacketNumber, lostBytes, _ protocol.ByteCount) {
+	b.connStats.PacketsLost.Add(1)
+	b.connStats.BytesLost.Add(uint64(lostBytes))
+	delete(b.sent, packetNumber)
+	b.lossInCycle = true
+	b.roundLostPkts++
+
+	// BBRv2-style immediate Startup exit when hitting a hard ISP/policer loss wall.
+	if b.mode == bbrStartup && b.roundLostPkts >= bbrStartupLossMinPkts {
+		total := b.roundAckedPkts + b.roundLostPkts
+		if total > 0 && float64(b.roundLostPkts)/float64(total) >= bbrStartupLossRatio {
+			b.filledPipe = true
+			b.mode = bbrDrain
+			b.pacingGain = bbrDrainGain
+			b.cwndGain = bbrCwndGain
+			b.cwnd = max(b.minCwnd(), min(b.cwnd, b.targetCwnd(1.0)))
+		}
+	}
+}
+
+func (b *bbrSender) OnRetransmissionTimeout(packetsRetransmitted bool) {
+	if !packetsRetransmitted {
+		return
+	}
+	b.cwnd = b.minCwnd()
+	b.filledPipe = false
+	b.fullBw = 0
+	b.fullBwCount = 0
+	b.mode = bbrStartup
+	b.pacingGain = bbrHighGain
+	b.cwndGain = bbrStartupCwndGain
+}
+
+func (b *bbrSender) SetMaxDatagramSize(s protocol.ByteCount) {
+	if s > b.maxDatagramSize {
+		b.maxDatagramSize = s
+		b.pacer.SetMaxDatagramSize(s)
+	}
+}

@@ -1,0 +1,9 @@
+package mux
+
+// SetLimitSize overrides the endpoint's receive buffer limit (default 1 MB)
+// so high-BDP transports like QUIC over ICE/TURN do not suffer silent drops.
+func (e *Endpoint) SetLimitSize(size int) {
+	if size > 0 {
+		e.buffer.SetLimitSize(size)
+	}
+}

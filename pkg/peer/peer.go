@@ -232,7 +232,7 @@ func newConfiguredPeer(cfg *Config) (*Peer, error) {
 	}
 	p := newPeer(cfg.Signal, network)
 	p.official = cfg.Official
-	if network.EnableQUIC && p.official == nil {
+	if useQUIC(network, p.official != nil) {
 		p.quicCert, err = quicCertificate()
 		if err != nil {
 			return nil, err
@@ -463,6 +463,8 @@ func newWebRTCAPI(network settings.Network) *webrtc.API {
 	s := webrtc.SettingEngine{LoggerFactory: newPionLoggerFactory()}
 	s.DetachDataChannels()
 	s.EnableDataChannelBlockWrite(true)
+	s.EnableSCTPZeroChecksum(true)
+	s.SetSCTPFastRtxWnd(64 << 10)
 	s.SetSCTPMaxReceiveBufferSize(uint32(network.SCTPReceiveBufferBytes))
 	s.SetSCTPMinCwnd(uint32(network.SCTPMinCwndBytes))
 	s.SetSCTPCwndCAStep(uint32(network.SCTPCwndCAStepBytes))
@@ -1164,14 +1166,17 @@ func (p *Peer) logConnectionStats(pc *webrtc.PeerConnection, role string) {
 	if stats.RTTMs > 0 {
 		rtt = strconv.FormatFloat(stats.RTTMs, 'f', 1, 64) + "ms"
 	}
-	var sctp string
-	if stats.SCTP != nil {
-		sctp = fmt.Sprintf(" sctp_cwnd=%dB sctp_rwnd=%dB sctp_srtt=%.1fms sctp_buffered=%dB",
+	var transportStats string
+	if stats.QUIC != nil {
+		transportStats = fmt.Sprintf(" tcp_protocol=quic quic_srtt=%.1fms quic_lost=%d",
+			stats.QUIC.SmoothedRTTMs, stats.QUIC.PacketsLost)
+	} else if stats.SCTP != nil {
+		transportStats = fmt.Sprintf(" sctp_cwnd=%dB sctp_rwnd=%dB sctp_srtt=%.1fms sctp_buffered=%dB",
 			stats.SCTP.CongestionWindowBytes, stats.SCTP.ReceiverWindowBytes, stats.SCTP.SmoothedRTTMs, stats.SCTP.BufferedAmountBytes)
 	}
 	logging.Infof(
 		"[%s peer] connection status: state=%s mode=%s local=%s remote=%s rtt=%s sent=%dB received=%dB%s",
-		role, stats.State, stats.Mode, stats.LocalAddr, stats.RemoteAddr, rtt, stats.BytesSent, stats.BytesReceived, sctp,
+		role, stats.State, stats.Mode, stats.LocalAddr, stats.RemoteAddr, rtt, stats.BytesSent, stats.BytesReceived, transportStats,
 	)
 }
 

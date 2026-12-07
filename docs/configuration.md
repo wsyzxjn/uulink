@@ -109,7 +109,7 @@ resolved network defaults explicit in the saved file.
 | `udp_buffer_bytes` | 4194304 | 1–67108864 |
 | `udp_idle_timeout_seconds` | 60 | 1–86400 |
 | `path_probe_interval_seconds` | 0 (off) | 1–3600 |
-| `enable_quic` | `false` | `true` or `false` |
+| `enable_quic` | `null` (auto) | `true`, `false`, or `null` |
 | `sctp_receive_buffer_bytes` | 4194304 | 1–67108864 |
 | `sctp_min_cwnd_bytes` | 131072 | 1–16777216 |
 | `sctp_cwnd_ca_step_bytes` | 32768 | 1–16777216 |
@@ -248,24 +248,31 @@ reports completed samples, two-second timeouts and the last successful RTT.
 The timeout fraction measures missed or late round trips in either direction,
 including local queues. One endpoint can enable sampling independently.
 
-### Experimental QUIC for TCP forwarding
+### QUIC and BBR transport builds
 
-Build each uulink endpoint with `python3 build/quic/go.py build -o uulink ./cmd/uulink`
-and set `"enable_quic": true` inside each endpoint's `network` configuration.
-When both peers advertise support, each forwarded TCP connection uses one
-bidirectional QUIC stream on the selected ICE candidate pair. QUIC authenticates
-both peers with the session's verified WebRTC certificates. Control and UDP
-forwarding continue over their WebRTC DataChannels. The ordinary configuration,
-a single opted-in endpoint, and `-official` use SCTP for TCP forwarding.
+Release binaries, Docker images, and local builds produced via
+`python3 build/quic/go.py build -o uulink ./cmd/uulink` include QUIC TCP
+forwarding with BBR congestion control (plus BBR pacing for SCTP fallback and
+`-official` tunnels). On these builds, `network.enable_quic` defaults to
+enabled when omitted or `null`: when both peers advertise support, each
+forwarded TCP connection uses one bidirectional QUIC stream on the selected ICE
+candidate pair, authenticated with the session's verified WebRTC certificates.
+Control and UDP forwarding continue over their WebRTC DataChannels.
 
-The default build returns a configuration error before starting a native tunnel
-with `enable_quic`. An official-mode tunnel can still start using SCTP.
-`GET /api/tunnels` reports the selected protocol in `session_stats[].tcp_protocol`.
-The dashboard's session table shows that protocol and its smoothed RTT.
-For QUIC sessions, `session_stats[].quic` includes wire bytes, lost packets, and
-smoothed RTT. The build helper adds a packet endpoint to a temporary copy of the
-pinned Pion dependency. Run its integration tests with
-`python3 build/quic/go.py test ./pkg/peer -run TestQUICTCPNegotiation`.
+Compatibility and overrides:
+
+- A legacy or SCTP-only peer automatically falls back to SCTP without error.
+- `-official` tunnels always use the official SCTP FILE channel.
+- Set `"enable_quic": false` inside `network` to force SCTP on a QUIC build.
+- On a plain `go build` without the QUIC helper, omitted/`null` `enable_quic`
+  uses SCTP, while an explicit `"enable_quic": true` fails fast with a
+  configuration error before starting a native tunnel.
+
+`GET /api/tunnels` reports the selected protocol in `session_stats[].tcp_protocol`,
+and periodic connection status logs print `tcp_protocol=quic quic_srtt=... quic_lost=...`
+for QUIC sessions. For QUIC sessions, `session_stats[].quic` includes wire bytes,
+lost packets, and smoothed RTT. Run the QUIC/BBR integration suite with
+`python3 build/quic/go.py test ./pkg/peer/...`.
 
 ### Single-stream bonding with Aggligator
 

@@ -1,0 +1,637 @@
+package sctp
+
+import (
+	"math"
+	"sync/atomic"
+	"time"
+)
+
+type sctpBBRMode int
+
+const (
+	sctpBBRStartup sctpBBRMode = iota
+	sctpBBRDrain
+	sctpBBRProbeBW
+	sctpBBRProbeRTT
+)
+
+const (
+	sctpBBRHighGain          = 2.885
+	sctpBBRDrainGain         = 1.0 / sctpBBRHighGain
+	sctpBBRCwndGain          = 2.0
+	sctpBBRStartupCwndGain   = 2.5
+	sctpBBRBwWindowRounds    = 10
+	sctpBBRMinRTTExpiry      = 10 * time.Second
+	sctpBBRProbeRTTDuration  = 200 * time.Millisecond
+	sctpBBRMinCwndPkts       = 4
+	sctpBBRInitialCwndPkts   = 64
+	sctpBBRFullBwThreshold   = 1.25
+	sctpBBRFullBwRounds      = 3
+	sctpBBRMinRTTFloor       = 100 * time.Microsecond
+	sctpBBRStartupLossRatio  = 0.05
+	sctpBBRStartupLossMin    = 12
+	sctpBBRSevereLossRatio   = 0.08
+	sctpBBRSevereLossMin     = 12
+	sctpBBRMaxCwndBytes      = 32 << 20
+	sctpBBRMinPacingRate     = 64 * 1024
+	sctpBBRPacerBurstPkts    = 10
+	sctpBBRPacerBurstWindow  = 2 * time.Millisecond
+)
+
+var sctpBBRGainCycle = [8]float64{1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0}
+
+type sctpWindowedMax struct {
+	window uint64
+	s      [3]struct {
+		val   float64 // bytes/sec
+		round uint64
+	}
+}
+
+func (w *sctpWindowedMax) reset(val float64, round uint64) {
+	for i := range w.s {
+		w.s[i].val = val
+		w.s[i].round = round
+	}
+}
+
+func (w *sctpWindowedMax) get() float64 {
+	return w.s[0].val
+}
+
+func (w *sctpWindowedMax) update(val float64, round uint64) {
+	if w.s[0].val == 0 || val >= w.s[0].val || round-w.s[2].round > w.window {
+		w.reset(val, round)
+		return
+	}
+	if val >= w.s[1].val {
+		w.s[1].val, w.s[1].round = val, round
+		w.s[2] = w.s[1]
+	} else if val >= w.s[2].val {
+		w.s[2].val, w.s[2].round = val, round
+	}
+	dt := round - w.s[0].round
+	if dt > w.window {
+		w.s[0] = w.s[1]
+		w.s[1] = w.s[2]
+		w.s[2].val, w.s[2].round = val, round
+		if round-w.s[0].round > w.window {
+			w.s[0] = w.s[1]
+			w.s[1] = w.s[2]
+		}
+	} else if w.s[1].round == w.s[0].round && dt > w.window/4 {
+		w.s[2].val, w.s[2].round = val, round
+		w.s[1] = w.s[2]
+	} else if w.s[2].round == w.s[1].round && dt > w.window/2 {
+		w.s[2].val, w.s[2].round = val, round
+	}
+}
+
+type sctpBBRChunkInfo struct {
+	sentTime            time.Time
+	firstSentTime       time.Time
+	deliveredAtSend     uint64
+	deliveredTimeAtSend time.Time
+	appLimited          bool
+}
+
+type sctpBBR struct {
+	initialized bool
+	mode        sctpBBRMode
+	pacingGain  float64
+	cwndGain    float64
+	cwnd        uint32
+
+	// Delivery rate sampler (protected by Association.lock).
+	sent               map[uint32]sctpBBRChunkInfo
+	hasSent            bool
+	largestSent        uint32
+	hasAcked           bool
+	largestAcked       uint32
+	totalDelivered     uint64
+	totalDeliveredTime time.Time
+	firstSentTime      time.Time
+	hasAppLimited      bool
+	appLimitedUntil    uint32
+
+	// Round tracking.
+	roundCount      uint64
+	hasRoundEnd     bool
+	currentRoundEnd uint32
+	maxBw           sctpWindowedMax
+
+	// Per-SACK accumulator (flushed in onSackFinished).
+	sackAckedBytes   uint64
+	sackRoundStart   bool
+	sackAppLimited   bool
+	sackHasRTT       bool
+	sackLatestRTT    time.Duration
+
+	// Startup full-bandwidth detection.
+	filledPipe  bool
+	fullBw      float64
+	fullBwCount int
+
+	// ProbeBW cycle.
+	cycleIndex     int
+	cycleStartTime time.Time
+	lossInCycle    bool
+
+	// Per-round loss tracking.
+	roundAckedPkts uint64
+	roundLostPkts  uint64
+
+	// MinRTT / ProbeRTT.
+	minRTT           time.Duration
+	minRTTStamp      time.Time
+	probeRTTDoneTime time.Time
+	probeRTTRoundHit bool
+	priorCwnd        uint32
+
+	// Lock-free pacer state (read/written exclusively by writeLoop except pacingRate).
+	pacingRate       atomic.Uint64 // bytes/sec
+	pacerLastSent    time.Time
+	pacerBudgetBytes float64
+	pacerTimer       *time.Timer
+}
+
+func (b *sctpBBR) ensureInit(mtu uint32) {
+	if b.initialized {
+		return
+	}
+	if mtu == 0 {
+		mtu = 1200
+	}
+	b.initialized = true
+	b.mode = sctpBBRStartup
+	b.pacingGain = sctpBBRHighGain
+	b.cwndGain = sctpBBRStartupCwndGain
+	b.cwnd = sctpBBRInitialCwndPkts * mtu
+	b.sent = make(map[uint32]sctpBBRChunkInfo, 256)
+	b.maxBw = sctpWindowedMax{window: sctpBBRBwWindowRounds}
+}
+
+func (b *sctpBBR) minCwnd(mtu uint32) uint32 {
+	if mtu == 0 {
+		mtu = 1200
+	}
+	return sctpBBRMinCwndPkts * mtu
+}
+
+func (b *sctpBBR) effectiveRTT(srttMs float64) time.Duration {
+	rtt := b.minRTT
+	if rtt <= 0 && srttMs > 0 {
+		rtt = time.Duration(srttMs * float64(time.Millisecond))
+	}
+	if rtt <= 0 {
+		rtt = 100 * time.Millisecond
+	}
+	if rtt < sctpBBRMinRTTFloor {
+		rtt = sctpBBRMinRTTFloor
+	}
+	return rtt
+}
+
+func (b *sctpBBR) targetBDP(srttMs float64) uint32 {
+	bw := b.maxBw.get()
+	if bw <= 0 {
+		return b.cwnd
+	}
+	bdp := bw * b.effectiveRTT(srttMs).Seconds()
+	if bdp > float64(sctpBBRMaxCwndBytes) {
+		return sctpBBRMaxCwndBytes
+	}
+	if bdp < 0 {
+		return 0
+	}
+	return uint32(bdp)
+}
+
+func (b *sctpBBR) targetCwnd(gain float64, mtu uint32, srttMs float64) uint32 {
+	bdp := float64(b.targetBDP(srttMs))
+	w := bdp*gain + float64(3*mtu)
+	minW := float64(b.minCwnd(mtu))
+	if w < minW {
+		w = minW
+	}
+	if w > float64(sctpBBRMaxCwndBytes) {
+		w = float64(sctpBBRMaxCwndBytes)
+	}
+	return uint32(w)
+}
+
+func (b *sctpBBR) publishPacingRate(srttMs float64) {
+	bw := b.maxBw.get()
+	rtt := b.effectiveRTT(srttMs).Seconds()
+	cwndRate := float64(b.cwnd) / rtt * b.pacingGain
+	var rate float64
+	if bw > 0 {
+		rate = bw * b.pacingGain
+		if !b.filledPipe && cwndRate > rate {
+			rate = cwndRate
+		}
+	} else {
+		rate = cwndRate
+	}
+	if rate < sctpBBRMinPacingRate {
+		rate = sctpBBRMinPacingRate
+	}
+	if rate > float64(math.MaxUint64/2) {
+		rate = float64(math.MaxUint64 / 2)
+	}
+	b.pacingRate.Store(uint64(rate))
+}
+
+// Called under Association.lock when a new DATA chunk enters inflightQueue.
+func (b *sctpBBR) onChunkSent(tsn uint32, size int, priorInflight uint32, now time.Time, curCwnd, mtu uint32, srttMs float64) {
+	b.ensureInit(mtu)
+	if !b.hasSent || sna32GT(tsn, b.largestSent) {
+		b.largestSent = tsn
+		b.hasSent = true
+	}
+	if priorInflight == 0 {
+		b.firstSentTime = now
+		b.totalDeliveredTime = now
+	}
+	effCwnd := max(curCwnd, b.cwnd)
+	if priorInflight+uint32(size) < effCwnd/2 {
+		b.hasAppLimited = true
+		b.appLimitedUntil = b.largestSent
+	}
+	b.sent[tsn] = sctpBBRChunkInfo{
+		sentTime:            now,
+		firstSentTime:       b.firstSentTime,
+		deliveredAtSend:     b.totalDelivered,
+		deliveredTimeAtSend: b.totalDeliveredTime,
+		appLimited:          b.hasAppLimited,
+	}
+	if b.pacingRate.Load() == 0 {
+		b.publishPacingRate(srttMs)
+	}
+}
+
+// Called under Association.lock for each newly ACKed or SACKed chunk.
+func (b *sctpBBR) onChunkAcked(tsn uint32, size int, nSent uint32, sendTime, now time.Time, priorInflight, mtu uint32) {
+	b.ensureInit(mtu)
+	b.totalDelivered += uint64(size)
+	b.totalDeliveredTime = now
+	b.sackAckedBytes += uint64(size)
+	b.roundAckedPkts++
+
+	if !b.hasAcked || sna32GT(tsn, b.largestAcked) {
+		b.largestAcked = tsn
+		b.hasAcked = true
+	}
+
+	info, ok := b.sent[tsn]
+	if ok {
+		delete(b.sent, tsn)
+		b.firstSentTime = info.sentTime
+	}
+
+	if b.hasAppLimited && sna32GTE(tsn, b.appLimitedUntil) {
+		b.hasAppLimited = false
+	}
+
+	if !b.hasRoundEnd || sna32GTE(tsn, b.currentRoundEnd) {
+		b.roundCount++
+		b.currentRoundEnd = b.largestSent
+		b.hasRoundEnd = b.hasSent
+		b.sackRoundStart = true
+	}
+
+	if info.appLimited || b.hasAppLimited || priorInflight < b.cwnd/2 {
+		b.sackAppLimited = true
+	}
+
+	if ok {
+		delivered := b.totalDelivered - info.deliveredAtSend
+		sendElapsed := info.sentTime.Sub(info.firstSentTime)
+		ackElapsed := now.Sub(info.deliveredTimeAtSend)
+		interval := max(sendElapsed, ackElapsed)
+		minInterval := sctpBBRMinRTTFloor
+		if b.minRTT > 0 && b.minRTT/4 > minInterval {
+			minInterval = b.minRTT / 4
+		}
+		if interval >= minInterval && delivered > 0 {
+			sample := float64(delivered) / interval.Seconds()
+			if !info.appLimited {
+				b.maxBw.update(sample, b.roundCount)
+			} else if delivered >= uint64(4*mtu) && sample > b.maxBw.get() {
+				b.maxBw.update(sample, b.roundCount)
+			}
+		}
+	}
+
+	if nSent == 1 && !sendTime.IsZero() {
+		rtt := now.Sub(sendTime)
+		if rtt > 0 {
+			if !b.sackHasRTT || rtt < b.sackLatestRTT {
+				b.sackLatestRTT = rtt
+				b.sackHasRTT = true
+			}
+		}
+	}
+}
+
+// Called under Association.lock when a chunk hits fast retransmit (missIndicator == 3).
+func (b *sctpBBR) onLoss(tsn uint32, mtu uint32, srttMs float64, setCWND func(uint32)) {
+	b.ensureInit(mtu)
+	delete(b.sent, tsn)
+	b.lossInCycle = true
+	b.roundLostPkts++
+
+	// BBRv2-style immediate Startup exit when hitting a hard ISP/policer loss wall.
+	if b.mode == sctpBBRStartup && b.roundLostPkts >= sctpBBRStartupLossMin {
+		total := b.roundAckedPkts + b.roundLostPkts
+		if total > 0 && float64(b.roundLostPkts)/float64(total) >= sctpBBRStartupLossRatio {
+			b.filledPipe = true
+			b.mode = sctpBBRDrain
+			b.pacingGain = sctpBBRDrainGain
+			b.cwndGain = sctpBBRCwndGain
+			b.cwnd = max(b.minCwnd(mtu), min(b.cwnd, b.targetCwnd(1.0, mtu, srttMs)))
+			setCWND(b.cwnd)
+			b.publishPacingRate(srttMs)
+		}
+	}
+}
+
+// Called under Association.lock on T3-rtx timeout.
+func (b *sctpBBR) onTimeout(mtu uint32, srttMs float64, setCWND func(uint32)) {
+	b.ensureInit(mtu)
+	b.cwnd = b.minCwnd(mtu)
+	b.filledPipe = false
+	b.fullBw = 0
+	b.fullBwCount = 0
+	b.mode = sctpBBRStartup
+	b.pacingGain = sctpBBRHighGain
+	b.cwndGain = sctpBBRStartupCwndGain
+	setCWND(b.cwnd)
+	b.publishPacingRate(srttMs)
+}
+
+// Called under Association.lock at the end of handleSack.
+func (b *sctpBBR) onSackFinished(now time.Time, inflightBytes, actualCwnd, mtu uint32, srttMs float64, setCWND func(uint32)) {
+	b.ensureInit(mtu)
+	ackedBytes := b.sackAckedBytes
+	roundStart := b.sackRoundStart
+	appLimited := b.sackAppLimited
+	hasRTT := b.sackHasRTT
+	latestRTT := b.sackLatestRTT
+
+	b.sackAckedBytes = 0
+	b.sackRoundStart = false
+	b.sackAppLimited = false
+	b.sackHasRTT = false
+	b.sackLatestRTT = 0
+
+	if ackedBytes == 0 && !hasRTT {
+		return
+	}
+
+	if hasRTT {
+		if latestRTT < sctpBBRMinRTTFloor {
+			latestRTT = sctpBBRMinRTTFloor
+		}
+		rttExpired := !b.minRTTStamp.IsZero() && now.Sub(b.minRTTStamp) > sctpBBRMinRTTExpiry
+		if b.minRTT == 0 || latestRTT <= b.minRTT || rttExpired {
+			b.minRTT = latestRTT
+			b.minRTTStamp = now
+		}
+		if b.mode != sctpBBRProbeRTT && rttExpired && b.filledPipe {
+			b.enterProbeRTT(mtu)
+		}
+	}
+
+	if roundStart {
+		totalRoundPkts := b.roundAckedPkts + b.roundLostPkts
+		if b.roundLostPkts >= sctpBBRSevereLossMin && totalRoundPkts > 0 &&
+			float64(b.roundLostPkts)/float64(totalRoundPkts) >= sctpBBRSevereLossRatio {
+			if cur := b.maxBw.get(); cur > 0 {
+				b.maxBw.reset(cur*0.85, b.roundCount)
+			}
+			b.cwnd = min(b.cwnd, b.targetCwnd(1.25, mtu, srttMs))
+		}
+		b.roundAckedPkts = 0
+		b.roundLostPkts = 0
+		b.pruneSentMap()
+	}
+
+	switch b.mode {
+	case sctpBBRStartup:
+		if roundStart && !b.filledPipe && !appLimited {
+			bw := b.maxBw.get()
+			if bw > 0 {
+				if bw >= b.fullBw*sctpBBRFullBwThreshold {
+					b.fullBw = bw
+					b.fullBwCount = 0
+				} else {
+					b.fullBwCount++
+					if b.fullBwCount >= sctpBBRFullBwRounds {
+						b.filledPipe = true
+					}
+				}
+			}
+		}
+		if b.filledPipe {
+			b.mode = sctpBBRDrain
+			b.pacingGain = sctpBBRDrainGain
+			b.cwndGain = sctpBBRStartupCwndGain
+		}
+	case sctpBBRDrain:
+		if inflightBytes <= b.targetBDP(srttMs) {
+			b.enterProbeBW(now)
+		}
+	case sctpBBRProbeBW:
+		b.updateProbeBWCycle(now, inflightBytes, mtu, srttMs)
+	case sctpBBRProbeRTT:
+		if b.probeRTTDoneTime.IsZero() {
+			// setCWND enforces Association.minCwnd (e.g. 128 KiB), so compare
+			// against the effective cwnd floor rather than 4*MTU alone.
+			probeFloor := max(b.minCwnd(mtu), actualCwnd)
+			if inflightBytes <= probeFloor+mtu {
+				b.probeRTTDoneTime = now.Add(sctpBBRProbeRTTDuration)
+				b.probeRTTRoundHit = false
+			}
+		} else {
+			if roundStart {
+				b.probeRTTRoundHit = true
+			}
+			if b.probeRTTRoundHit && !now.Before(b.probeRTTDoneTime) {
+				b.minRTTStamp = now
+				b.cwnd = max(b.cwnd, b.priorCwnd)
+				if b.filledPipe {
+					b.enterProbeBW(now)
+				} else {
+					b.mode = sctpBBRStartup
+					b.pacingGain = sctpBBRHighGain
+					b.cwndGain = sctpBBRStartupCwndGain
+				}
+			}
+		}
+	}
+
+	b.updateCwnd(ackedBytes, mtu, srttMs)
+	setCWND(b.cwnd)
+	b.publishPacingRate(srttMs)
+}
+
+func (b *sctpBBR) enterProbeBW(now time.Time) {
+	b.mode = sctpBBRProbeBW
+	b.cwndGain = sctpBBRCwndGain
+	b.cycleIndex = 0
+	b.cycleStartTime = now
+	b.lossInCycle = false
+	b.pacingGain = sctpBBRGainCycle[b.cycleIndex]
+}
+
+func (b *sctpBBR) updateProbeBWCycle(now time.Time, inflightBytes, mtu uint32, srttMs float64) {
+	if b.cycleStartTime.IsZero() {
+		b.cycleStartTime = now
+		return
+	}
+	elapsed := now.Sub(b.cycleStartTime)
+	cycleDur := max(b.effectiveRTT(srttMs), 10*time.Millisecond)
+	advance := elapsed >= cycleDur
+	if !advance {
+		if b.pacingGain > 1.0 && (b.lossInCycle || inflightBytes >= b.targetCwnd(b.pacingGain, mtu, srttMs)) {
+			advance = true
+		} else if b.pacingGain < 1.0 && inflightBytes <= b.targetBDP(srttMs) {
+			advance = true
+		}
+	}
+	if advance {
+		b.cycleIndex = (b.cycleIndex + 1) % len(sctpBBRGainCycle)
+		b.cycleStartTime = now
+		b.lossInCycle = false
+		b.pacingGain = sctpBBRGainCycle[b.cycleIndex]
+	}
+}
+
+func (b *sctpBBR) enterProbeRTT(mtu uint32) {
+	b.priorCwnd = b.cwnd
+	b.mode = sctpBBRProbeRTT
+	b.pacingGain = 1.0
+	b.cwndGain = 1.0
+	b.probeRTTDoneTime = time.Time{}
+	b.probeRTTRoundHit = false
+	b.cwnd = b.minCwnd(mtu)
+}
+
+func (b *sctpBBR) updateCwnd(ackedBytes uint64, mtu uint32, srttMs float64) {
+	if b.mode == sctpBBRProbeRTT {
+		b.cwnd = b.minCwnd(mtu)
+		return
+	}
+	acked := uint32(min(ackedBytes, uint64(sctpBBRMaxCwndBytes)))
+	if b.mode == sctpBBRStartup {
+		if b.maxBw.get() <= 0 {
+			b.cwnd = min(sctpBBRMaxCwndBytes, b.cwnd+acked)
+			return
+		}
+		target := max(sctpBBRInitialCwndPkts*mtu, b.targetCwnd(b.cwndGain, mtu, srttMs))
+		b.cwnd = min(sctpBBRMaxCwndBytes, min(b.cwnd+acked, target))
+		return
+	}
+	target := b.targetCwnd(b.cwndGain, mtu, srttMs)
+	if b.filledPipe {
+		b.cwnd = min(b.cwnd+acked, target)
+		if b.cwnd < target && target-b.cwnd > 4*mtu {
+			b.cwnd = target
+		}
+	} else if b.cwnd < target || b.totalDelivered < uint64(sctpBBRInitialCwndPkts*mtu) {
+		b.cwnd = min(sctpBBRMaxCwndBytes, b.cwnd+acked)
+	}
+	if b.cwnd < b.minCwnd(mtu) {
+		b.cwnd = b.minCwnd(mtu)
+	}
+	if b.cwnd > sctpBBRMaxCwndBytes {
+		b.cwnd = sctpBBRMaxCwndBytes
+	}
+}
+
+func (b *sctpBBR) pruneSentMap() {
+	if len(b.sent) <= 4096 || !b.hasAcked {
+		return
+	}
+	const keepWindow = 8192
+	cutoff := b.largestAcked - keepWindow
+	for tsn := range b.sent {
+		if sna32LT(tsn, cutoff) {
+			delete(b.sent, tsn)
+		}
+	}
+}
+
+// pacePacket smoothly paces outbound DATA/I-DATA packets in writeLoop without
+// holding Association.lock. Control packets (SACK, HEARTBEAT, ABORT, etc.) pass
+// immediately without pacing.
+func (b *sctpBBR) pacePacket(raw []byte, mtu uint32, closeCh <-chan struct{}) bool {
+	if len(raw) <= int(commonHeaderSize) {
+		return true
+	}
+	ct := chunkType(raw[commonHeaderSize])
+	if ct != ctPayloadData && ct != ctIData {
+		return true
+	}
+	rate := float64(b.pacingRate.Load())
+	if rate <= 0 {
+		return true
+	}
+	if mtu == 0 {
+		mtu = 1200
+	}
+	maxBurst := max(float64(sctpBBRPacerBurstPkts*mtu), rate*sctpBBRPacerBurstWindow.Seconds())
+	now := time.Now()
+	if b.pacerLastSent.IsZero() {
+		b.pacerBudgetBytes = maxBurst
+		b.pacerLastSent = now
+	} else {
+		dt := now.Sub(b.pacerLastSent).Seconds()
+		if dt > 0 {
+			b.pacerBudgetBytes = min(maxBurst, b.pacerBudgetBytes+rate*dt)
+		}
+		b.pacerLastSent = now
+	}
+
+	pktSize := float64(len(raw))
+	if b.pacerBudgetBytes < pktSize {
+		waitSec := (pktSize - b.pacerBudgetBytes) / rate
+		wait := time.Duration(waitSec * float64(time.Second))
+		if wait >= 200*time.Microsecond {
+			if b.pacerTimer == nil {
+				b.pacerTimer = time.NewTimer(wait)
+			} else {
+				if !b.pacerTimer.Stop() {
+					select {
+					case <-b.pacerTimer.C:
+					default:
+					}
+				}
+				b.pacerTimer.Reset(wait)
+			}
+			select {
+			case <-b.pacerTimer.C:
+				after := time.Now()
+				dt := after.Sub(b.pacerLastSent).Seconds()
+				if dt > 0 {
+					b.pacerBudgetBytes = min(maxBurst, b.pacerBudgetBytes+rate*dt)
+				}
+				b.pacerLastSent = after
+			case <-closeCh:
+				return false
+			}
+		}
+	}
+	b.pacerBudgetBytes -= pktSize
+	if b.pacerBudgetBytes < -maxBurst {
+		b.pacerBudgetBytes = -maxBurst
+	}
+	return true
+}
+
+func (b *sctpBBR) stopPacer() {
+	if b.pacerTimer != nil {
+		b.pacerTimer.Stop()
+	}
+}

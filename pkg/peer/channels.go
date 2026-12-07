@@ -94,7 +94,7 @@ func (p *Peer) attachControl(dc *webrtc.DataChannel) {
 			remote := pc.RemoteDescription()
 			if supportsQUIC(remote) {
 				ctx, cancel := context.WithTimeout(context.Background(), time.Duration(p.network.TransportTimeoutSeconds)*time.Second)
-				transport, err = connectQUIC(ctx, dc.Transport().Transport(), cert, remote.Type == webrtc.SDPTypeAnswer, p.network.KeepAliveSeconds)
+				transport, err = connectQUIC(ctx, dc.Transport().Transport(), cert, remote.Type == webrtc.SDPTypeAnswer, p.network)
 				cancel()
 				if err != nil {
 					logging.Errorf("[peer] negotiated QUIC handshake failed: %v", err)
@@ -202,7 +202,7 @@ func (p *Peer) SendControl(data []byte) error {
 }
 
 func (p *Peer) OpenTCP(ctx context.Context) (datachannel.ReadWriteCloserDeadliner, error) {
-	if p.network.EnableQUIC && p.official == nil {
+	if useQUIC(p.network, p.official != nil) {
 		select {
 		case <-p.controlReady:
 		case <-ctx.Done():
