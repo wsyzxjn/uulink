@@ -564,3 +564,290 @@ func TestQUICUnderLoss(t *testing.T) {
 	}
 	runWANTrial(t, true, prof, 2<<20)
 }
+
+func runWANUDPTrial(t *testing.T, enableQUIC bool, prof wanProfile, pktSize int, count int, pace time.Duration) {
+	t.Helper()
+	network := settings.Defaults()
+	network.EnableQUIC = settings.BoolPtr(enableQUIC)
+	network.UDPBufferBytes = 16 << 20
+	network.SCTPReceiveBufferBytes = 16 << 20
+	network, err := network.Resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Sink + Echo UDP target.
+	// Bytes 0..3: sequence number (0xFFFFFFFF = echo probe, otherwise sink).
+	target, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	var rxCount atomic.Uint64
+	var rxBytes atomic.Uint64
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, from, err := target.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if n >= 8 && buf[0] == 0xFF && buf[1] == 0xFF && buf[2] == 0xFF && buf[3] == 0xFF {
+				_, _ = target.WriteTo(buf[:n], from)
+				continue
+			}
+			rxCount.Add(1)
+			rxBytes.Add(uint64(n))
+		}
+	}()
+
+	linkA := newWANLink(prof, 201)
+	linkZ := newWANLink(prof, 202)
+	left, right := localWANPeerPair(t, network, linkA, linkZ)
+	linkA.setImpairActive(true)
+	linkZ.setImpairActive(true)
+
+	port := target.LocalAddr().(*net.UDPAddr).Port
+	rule := tunnel.Rule{ID: "udp1", Protocol: "udp", TargetHost: "127.0.0.1", TargetPort: port}
+	local, err := tunnel.NewTunnelWithSettings([]tunnel.Rule{rule}, tunnel.NewSessionPool(1, nil), network)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := tunnel.NewTunnelWithSettings(nil, tunnel.NewSessionPool(1, nil), network)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.SetSecurityPolicy(tunnel.SecurityPolicy{AllowedPorts: map[int]bool{port: true}})
+	local.AddSession("primary", left)
+	remote.AddSession("primary", right)
+	defer local.Stop()
+	defer remote.Stop()
+	if err := local.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	addr, err := local.ListenerAddr(rule.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Warmup & measure echo RTT on separate probe socket.
+	probeConn, err := net.Dial("udp", addr.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probeConn.Close()
+	probePkt := make([]byte, pktSize)
+	probePkt[0], probePkt[1], probePkt[2], probePkt[3] = 0xFF, 0xFF, 0xFF, 0xFF
+	var rtts []time.Duration
+	probeLost := 0
+	for i := range 10 {
+		probePkt[4] = byte(i)
+		t0 := time.Now()
+		_, _ = probeConn.Write(probePkt)
+		_ = probeConn.SetReadDeadline(time.Now().Add(800 * time.Millisecond))
+		var resp [65535]byte
+		n, err := probeConn.Read(resp[:])
+		if err != nil || n != pktSize {
+			probeLost++
+		} else {
+			rtts = append(rtts, time.Since(t0))
+		}
+	}
+
+	// Sustained UDP stream (WireGuard-like packets).
+	dataConn, err := net.Dial("udp", addr.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dataConn.Close()
+	payload := make([]byte, pktSize)
+	for i := range payload {
+		payload[i] = byte(i * 17)
+	}
+	payload[0] = 0x01
+	start := time.Now()
+	next := start
+	for i := range count {
+		if pace > 0 {
+			if wait := time.Until(next); wait > 0 {
+				time.Sleep(wait)
+			}
+			next = next.Add(pace)
+		}
+		payload[4] = byte(i >> 8)
+		payload[5] = byte(i)
+		_, _ = dataConn.Write(payload)
+	}
+	sendDur := time.Since(start)
+	// Drain in-flight packets (2.5 * RTT).
+	time.Sleep(max(300*time.Millisecond, prof.oneWayDelay*5))
+	got := rxCount.Load()
+	gotBytes := rxBytes.Load()
+	lossPct := 100 * float64(uint64(count)-got) / float64(count)
+	mbps := float64(gotBytes*8) / (sendDur.Seconds() * 1e6)
+
+	slices.Sort(rtts)
+	var p50, p95 time.Duration
+	if len(rtts) > 0 {
+		p50 = rtts[len(rtts)/2]
+		p95 = rtts[min(len(rtts)-1, len(rtts)*95/100)]
+	}
+	mode := "sctp-udp"
+	if enableQUIC {
+		mode = "quic-dgram"
+	}
+	t.Logf("%-18s %-10s size=%4dB | recv=%d/%d (loss=%4.1f%%) | goodput=%6.2f Mbps | echo p50=%3dms p95=%3dms lost=%d | local_drop=%d | sim_drop=%d/%d",
+		prof.name, mode, pktSize, got, count, lossPct, mbps,
+		p50.Milliseconds(), p95.Milliseconds(), probeLost,
+		local.Stats().UDPDropped, linkA.dropped.Load(), linkA.sent.Load())
+}
+
+func TestWANUDPCompare(t *testing.T) {
+	if os.Getenv("UULINK_WAN_BENCH") != "1" {
+		t.Skip("set UULINK_WAN_BENCH=1 to run WAN UDP & scheduling benchmarks")
+	}
+	level := logging.CurrentLevel()
+	logging.SetLevel(logging.LevelError)
+	defer logging.SetLevel(level)
+
+	prof := wanProfile{
+		name:        "wan_180ms_loss0.5",
+		oneWayDelay: 90 * time.Millisecond,
+		lossRate:    0.005,
+		rateMbps:    80,
+	}
+	// Sustained ~3.5s UDP streams so BBR exits Startup and runs at steady state.
+	for _, tc := range []struct {
+		name    string
+		pktSize int
+		count   int
+		pace    time.Duration
+	}{
+		{"wg_1150B_25Mbps_3.5s", 1150, 9500, 368 * time.Microsecond},
+		{"wg_1150B_50Mbps_3.5s", 1150, 19000, 184 * time.Microsecond},
+		{"wg_1420B_50Mbps_3.5s", 1420, 15400, 227 * time.Microsecond},
+	} {
+		t.Run(tc.name+"/sctp", func(t *testing.T) {
+			runWANUDPTrial(t, false, prof, tc.pktSize, tc.count, tc.pace)
+		})
+		t.Run(tc.name+"/quic", func(t *testing.T) {
+			runWANUDPTrial(t, true, prof, tc.pktSize, tc.count, tc.pace)
+		})
+	}
+}
+
+func TestWANMixedPoolSmartScheduling(t *testing.T) {
+	if os.Getenv("UULINK_WAN_BENCH") != "1" {
+		t.Skip("set UULINK_WAN_BENCH=1 to run WAN UDP & scheduling benchmarks")
+	}
+	level := logging.CurrentLevel()
+	logging.SetLevel(logging.LevelError)
+	defer logging.SetLevel(level)
+
+	network := settings.Defaults()
+	network.EnableQUIC = settings.BoolPtr(true)
+	network.UDPBufferBytes = 8 << 20
+	network, err := network.Resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	const flowSize = 512 << 10 // 512 KiB per flow
+	blob := make([]byte, flowSize)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				_, _ = c.Write(blob)
+			}()
+		}
+	}()
+
+	goodProf := wanProfile{name: "good", oneWayDelay: 90 * time.Millisecond, lossRate: 0.002, rateMbps: 100}
+	badProf := wanProfile{name: "bad", oneWayDelay: 210 * time.Millisecond, lossRate: 0.12, rateMbps: 20}
+
+	pool := tunnel.NewSessionPool(4, nil)
+	port := ln.Addr().(*net.TCPAddr).Port
+	rule := tunnel.Rule{ID: "1", Protocol: "tcp", TargetHost: "127.0.0.1", TargetPort: port}
+	local, err := tunnel.NewTunnelWithSettings([]tunnel.Rule{rule}, pool, network)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := tunnel.NewTunnelWithSettings(nil, tunnel.NewSessionPool(4, nil), network)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.SetSecurityPolicy(tunnel.SecurityPolicy{AllowedPorts: map[int]bool{port: true}})
+
+	profiles := []wanProfile{goodProf, goodProf, goodProf, badProf}
+	ids := []string{"good-1", "good-2", "good-3", "bad-4"}
+	var peers []*Peer
+	for i, prof := range profiles {
+		la := newWANLink(prof, uint64(300+i*2))
+		lz := newWANLink(prof, uint64(301+i*2))
+		l, r := localWANPeerPair(t, network, la, lz)
+		la.setImpairActive(true)
+		lz.setImpairActive(true)
+		local.AddSession(ids[i], l)
+		remote.AddSession(ids[i], r)
+		peers = append(peers, l)
+	}
+	defer local.Stop()
+	defer remote.Stop()
+	if err := local.Start(); err != nil {
+		t.Fatal(err)
+	}
+	addr, err := local.ListenerAddr(rule.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Send 16 flows (4 warmup + 12 steady). Record bytes sent/received per peer to see distribution.
+	var beforeBytes [4]uint64
+	for round := range 16 {
+		if round == 4 {
+			for i, p := range peers {
+				beforeBytes[i] = p.ConnectionStats().QUIC.BytesReceived
+			}
+		}
+		c, err := net.DialTimeout("tcp", addr.String(), 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c.SetDeadline(time.Now().Add(15 * time.Second))
+		if _, err := io.CopyN(io.Discard, c, flowSize); err != nil {
+			t.Fatal(err)
+		}
+		_ = c.Close()
+	}
+
+	health := pool.SessionHealth()
+	var steadyGood, steadyBad uint64
+	for i, p := range peers {
+		delta := p.ConnectionStats().QUIC.BytesReceived - beforeBytes[i]
+		qs := p.ConnectionStats().QUIC
+		t.Logf("slot=%s steady_rx=%dB srtt=%.1fms loss_rate=%.1f%% degraded=%v outlier=%v stalled=%v",
+			ids[i], delta, qs.SmoothedRTTMs, qs.LossRate*100, health[i].Degraded, health[i].Outlier, health[i].Stalled)
+		if i < 3 {
+			steadyGood += delta
+		} else {
+			steadyBad += delta
+		}
+	}
+	if !health[3].Degraded {
+		t.Fatalf("expected bad-4 (420ms RTT, 12%% loss) to be flagged Degraded, got %+v", health[3])
+	}
+	if steadyBad > flowSize/2 {
+		t.Fatalf("expected steady-state flows to avoid bad-4, but bad-4 carried %dB (good=%dB)", steadyBad, steadyGood)
+	}
+}

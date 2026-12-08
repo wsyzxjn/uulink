@@ -94,3 +94,60 @@ func TestPoolUsesMeasuredDelayAndBackpressure(t *testing.T) {
 		t.Fatal("explicitly pinned flow changed paths")
 	}
 }
+
+func TestPoolAvoidsRelativeLatencyOutlier(t *testing.T) {
+	pool := NewSessionPool(4, nil)
+	g1 := &session{id: "g1", peer: measuredPeer{delay: 180 * time.Millisecond}}
+	g2 := &session{id: "g2", peer: measuredPeer{delay: 185 * time.Millisecond}}
+	g3 := &session{id: "g3", peer: measuredPeer{delay: 190 * time.Millisecond}}
+	bad := &session{id: "bad", peer: measuredPeer{delay: 450 * time.Millisecond}}
+	for _, s := range []*session{g1, g2, g3, bad} {
+		pool.add(s)
+	}
+
+	health := pool.SessionHealth()
+	var badHealth *SessionHealth
+	for i := range health {
+		if health[i].ID == "bad" {
+			badHealth = &health[i]
+		} else if health[i].Degraded || health[i].Outlier {
+			t.Fatalf("healthy slot %s flagged degraded: %+v", health[i].ID, health[i])
+		}
+	}
+	if badHealth == nil || !badHealth.Outlier || !badHealth.Degraded {
+		t.Fatalf("expected bad slot to be flagged outlier+degraded, got %+v", badHealth)
+	}
+
+	// Automatic scheduling must avoid the outlier even after healthy slots carry load.
+	for range 9 {
+		picked := pool.acquireSlot(0)
+		if picked == bad {
+			t.Fatal("automatic scheduler routed a flow onto the latency outlier slot")
+		}
+	}
+	if pool.acquireSlot(bad.slot) != bad {
+		t.Fatal("explicitly pinned slot must still route to the outlier slot")
+	}
+}
+
+func TestPoolUniformLatenciesNotFlaggedOutlier(t *testing.T) {
+	pool := NewSessionPool(3, nil)
+	s1 := &session{id: "s1", peer: measuredPeer{delay: 180 * time.Millisecond}}
+	s2 := &session{id: "s2", peer: measuredPeer{delay: 210 * time.Millisecond}}
+	s3 := &session{id: "s3", peer: measuredPeer{delay: 240 * time.Millisecond}}
+	for _, s := range []*session{s1, s2, s3} {
+		pool.add(s)
+	}
+	for _, h := range pool.SessionHealth() {
+		if h.Degraded || h.Outlier {
+			t.Fatalf("uniform pool should not flag outlier: %+v", h)
+		}
+	}
+	seen := make(map[string]bool)
+	for range 3 {
+		seen[pool.acquireSlot(0).id] = true
+	}
+	if len(seen) != 3 {
+		t.Fatalf("expected balanced scheduling across all 3 sessions, saw %v", seen)
+	}
+}

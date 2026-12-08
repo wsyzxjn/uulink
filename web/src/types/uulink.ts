@@ -127,8 +127,12 @@ interface SessionTelemetry {
   quic?: {
     bytes_sent: number;
     bytes_received: number;
+    packets_sent?: number;
     packets_lost: number;
+    loss_rate?: number;
     smoothed_rtt_ms: number;
+    min_rtt_ms?: number;
+    datagrams?: boolean;
   };
   probe?: { samples: number; timeouts: number; last_rtt_ms?: number };
   slot?: number;

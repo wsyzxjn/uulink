@@ -60,27 +60,92 @@ func NewSessionPool(target int, expand func(int) error) *SessionPool {
 	return &SessionPool{target: target, expand: expand}
 }
 
+type SessionHealth struct {
+	ID            string
+	Slot          int
+	ActiveStreams int64
+	Delay         time.Duration
+	Stalled       bool
+	Outlier       bool
+	Degraded      bool
+}
+
+const (
+	poolOutlierMinSessions = 3
+	poolOutlierMinRatio    = 2
+	poolOutlierMinExcess   = 100 * time.Millisecond
+)
+
+// evaluateLocked measures each session's current health and flags relative
+// latency outliers when at least three sessions are present.
+func (p *SessionPool) evaluateLocked() []SessionHealth {
+	health := make([]SessionHealth, len(p.sessions))
+	var delays []time.Duration
+	measure := len(p.sessions) > 1
+	for i, s := range p.sessions {
+		var delay time.Duration
+		var stalled bool
+		if measure {
+			if quality, ok := s.peer.(interface{ PathQuality() (time.Duration, bool) }); ok {
+				delay, stalled = quality.PathQuality()
+			}
+		}
+		health[i] = SessionHealth{
+			ID:            s.id,
+			Slot:          s.slot,
+			ActiveStreams: s.active.Load(),
+			Delay:         delay,
+			Stalled:       stalled,
+			Degraded:      stalled,
+		}
+		if !stalled && delay > 0 {
+			delays = append(delays, delay)
+		}
+	}
+	if len(p.sessions) >= poolOutlierMinSessions && len(delays) >= poolOutlierMinSessions {
+		slices.Sort(delays)
+		median := delays[len(delays)/2]
+		if median > 0 {
+			for i := range health {
+				if health[i].Delay >= median*poolOutlierMinRatio && health[i].Delay-median >= poolOutlierMinExcess {
+					health[i].Outlier = true
+					health[i].Degraded = true
+				}
+			}
+		}
+	}
+	return health
+}
+
+func (p *SessionPool) SessionHealth() []SessionHealth {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.evaluateLocked()
+}
+
 func (p *SessionPool) acquireSlot(slot int) *session {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if slot != 0 {
+		for _, s := range p.sessions {
+			if s.slot == slot {
+				s.active.Add(1)
+				return s
+			}
+		}
+		return nil
+	}
+	health := p.evaluateLocked()
 	var best *session
 	var bestDelay time.Duration
-	var bestStalled bool
+	var bestDegraded bool
 	var bestLoad int64
-	for _, s := range p.sessions {
-		if slot != 0 && s.slot != slot {
-			continue
-		}
-		var delay time.Duration
-		var stalled bool
-		if quality, ok := s.peer.(interface{ PathQuality() (time.Duration, bool) }); ok && slot == 0 && len(p.sessions) > 1 {
-			delay, stalled = quality.PathQuality()
-		}
-		load := s.active.Load()
-		if best == nil || (bestStalled && !stalled) ||
-			(stalled == bestStalled && (load < bestLoad || load == bestLoad && delay > 0 && bestDelay > 0 && delay < bestDelay)) {
+	for i, s := range p.sessions {
+		h := health[i]
+		if best == nil || (bestDegraded && !h.Degraded) ||
+			(h.Degraded == bestDegraded && (h.ActiveStreams < bestLoad || h.ActiveStreams == bestLoad && h.Delay > 0 && bestDelay > 0 && h.Delay < bestDelay)) {
 			best = s
-			bestDelay, bestStalled, bestLoad = delay, stalled, load
+			bestDelay, bestDegraded, bestLoad = h.Delay, h.Degraded, h.ActiveStreams
 		}
 	}
 	if best != nil {

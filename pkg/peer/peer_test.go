@@ -3,6 +3,7 @@ package peer
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/wsyzxjn/uulink/pkg/signaling"
 )
@@ -107,5 +108,40 @@ func TestControlAckDataUnmarshalMsg(t *testing.T) {
 	}
 	if ack.Code != CodeInternationalConnectDenied || ack.Msg != "cross-border control denied" {
 		t.Fatalf("ack = %+v, want code=%d msg=%q", ack, CodeInternationalConnectDenied, "cross-border control denied")
+	}
+}
+
+func TestEvaluateQUICQuality(t *testing.T) {
+	// Healthy path with 1% loss: delay scaled by 1.1x, not stalled.
+	delay, stalled := evaluateQUICQuality(QUICStats{SmoothedRTTMs: 200, MinRTTMs: 180, LossRate: 0.01}, PathProbeStats{})
+	if stalled {
+		t.Fatal("healthy 1% loss path should not be marked stalled")
+	}
+	if delay < 215*time.Millisecond || delay > 225*time.Millisecond {
+		t.Fatalf("unexpected effective delay %s", delay)
+	}
+
+	// High loss (>= 8%) must mark stalled.
+	delay, stalled = evaluateQUICQuality(QUICStats{SmoothedRTTMs: 200, MinRTTMs: 180, LossRate: 0.10}, PathProbeStats{})
+	if !stalled || delay < 390*time.Millisecond {
+		t.Fatalf("10%% loss should mark stalled with penalized delay, got delay=%s stalled=%v", delay, stalled)
+	}
+
+	// Extreme RTT bloat (>= 3x minRTT and +150ms) must mark stalled.
+	_, stalled = evaluateQUICQuality(QUICStats{SmoothedRTTMs: 600, MinRTTMs: 180, LossRate: 0}, PathProbeStats{})
+	if !stalled {
+		t.Fatal("3.3x RTT bloat should mark stalled")
+	}
+
+	// Small absolute RTT jump (5ms -> 20ms) must NOT mark stalled.
+	_, stalled = evaluateQUICQuality(QUICStats{SmoothedRTTMs: 20, MinRTTMs: 5, LossRate: 0}, PathProbeStats{})
+	if stalled {
+		t.Fatal("tiny absolute RTT jump on LAN should not mark stalled")
+	}
+
+	// Probe timeout rate >= 30% must mark stalled.
+	_, stalled = evaluateQUICQuality(QUICStats{SmoothedRTTMs: 180, MinRTTMs: 170}, PathProbeStats{Samples: 5, Timeouts: 2})
+	if !stalled {
+		t.Fatal("40% path probe timeouts should mark stalled")
 	}
 }

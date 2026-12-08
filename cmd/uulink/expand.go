@@ -311,6 +311,97 @@ func newExpansionMinter(cfg *auth.Config, tun *tunnel.Tunnel, pool *tunnel.Sessi
 	}
 }
 
+const (
+	defaultSlotWarmup        = 30 * time.Second
+	defaultSlotEvictCooldown = 2 * time.Minute
+	defaultSlotIdleTicks     = 6  // 30s at 5s reconcile cadence
+	defaultSlotBusyTicks     = 12 // 60s at 5s reconcile cadence
+)
+
+// poolHealthTracker identifies persistently degraded expansion slots while
+// protecting freshly joined sessions, active streams, and pools where every
+// path is simultaneously impaired.
+type poolHealthTracker struct {
+	warmup        time.Duration
+	cooldown      time.Duration
+	idleTicks     int
+	busyTicks     int
+	joinedAt      map[string]time.Time
+	degradedTicks map[string]int
+	lastEvictAt   time.Time
+}
+
+func newPoolHealthTracker() *poolHealthTracker {
+	return &poolHealthTracker{
+		warmup:        defaultSlotWarmup,
+		cooldown:      defaultSlotEvictCooldown,
+		idleTicks:     defaultSlotIdleTicks,
+		busyTicks:     defaultSlotBusyTicks,
+		joinedAt:      make(map[string]time.Time),
+		degradedTicks: make(map[string]int),
+	}
+}
+
+func (t *poolHealthTracker) evaluate(now time.Time, sessions []tunnel.SessionHealth, evictable map[string]bool) *tunnel.SessionHealth {
+	present := make(map[string]bool, len(sessions))
+	healthyCount := 0
+	for _, s := range sessions {
+		present[s.ID] = true
+		if _, ok := t.joinedAt[s.ID]; !ok {
+			t.joinedAt[s.ID] = now
+		}
+		if s.Degraded {
+			t.degradedTicks[s.ID]++
+		} else {
+			t.degradedTicks[s.ID] = 0
+			healthyCount++
+		}
+	}
+	for id := range t.joinedAt {
+		if !present[id] {
+			delete(t.joinedAt, id)
+			delete(t.degradedTicks, id)
+		}
+	}
+	if healthyCount == 0 {
+		return nil
+	}
+	if !t.lastEvictAt.IsZero() && now.Sub(t.lastEvictAt) < t.cooldown {
+		return nil
+	}
+	var victim *tunnel.SessionHealth
+	victimTicks := 0
+	for i := range sessions {
+		s := &sessions[i]
+		if !s.Degraded || !evictable[s.ID] {
+			continue
+		}
+		if now.Sub(t.joinedAt[s.ID]) < t.warmup {
+			continue
+		}
+		ticks := t.degradedTicks[s.ID]
+		threshold := t.idleTicks
+		if s.ActiveStreams > 0 {
+			threshold = t.busyTicks
+		}
+		if ticks < threshold {
+			continue
+		}
+		if victim == nil || ticks > victimTicks || (ticks == victimTicks && s.Delay > victim.Delay) {
+			victim = s
+			victimTicks = ticks
+		}
+	}
+	if victim != nil {
+		t.lastEvictAt = now
+		delete(t.joinedAt, victim.ID)
+		delete(t.degradedTicks, victim.ID)
+		copyVictim := *victim
+		return &copyVictim
+	}
+	return nil
+}
+
 // maintainControllerPool is the sole repair coordinator. It retries partial
 // expansion with capped backoff and never rejoins an already healthy room.
 func maintainControllerPool(client *api.Client, cfg *auth.Config, n *expandNegotiator, p *peer.Peer, tun *tunnel.Tunnel, pool *tunnel.SessionPool, set *sessionSet, target int, mode peer.TransportMode, p2pTimeout time.Duration, policy tunnel.SecurityPolicy) error {
@@ -322,6 +413,7 @@ func maintainControllerPool(client *api.Client, cfg *auth.Config, n *expandNegot
 		return nil
 	}
 	known := make(map[string]*sessionRuntime)
+	healthTracker := newPoolHealthTracker()
 	return reconcileLoop(set.ctx, func(ctx context.Context) error {
 		for id, rt := range known {
 			select {
@@ -332,6 +424,20 @@ func maintainControllerPool(client *api.Client, cfg *auth.Config, n *expandNegot
 		}
 		before := pool.SessionCount()
 		if before >= target {
+			evictable := make(map[string]bool, len(known))
+			bySessionID := make(map[string]string, len(known))
+			for shareID, rt := range known {
+				evictable[rt.id] = true
+				bySessionID[rt.id] = shareID
+			}
+			if victim := healthTracker.evaluate(time.Now(), pool.SessionHealth(), evictable); victim != nil {
+				if shareID, ok := bySessionID[victim.ID]; ok {
+					logging.Warnf("[pool] evicting degraded session %s (slot=%d delay=%s active=%d stalled=%t outlier=%t); requesting replacement",
+						victim.ID, victim.Slot, victim.Delay.Round(time.Millisecond), victim.ActiveStreams, victim.Stalled, victim.Outlier)
+					delete(known, shareID)
+					set.remove(victim.ID)
+				}
+			}
 			return nil
 		}
 		select {

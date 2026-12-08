@@ -51,11 +51,7 @@ func (p *Peer) acceptDataChannel(dc *webrtc.DataChannel) {
 			}
 			defer ch.Close()
 			if dc.Label() == "udp" {
-				select {
-				case <-p.udpHandlerReady:
-					p.udpHandler(dc.Protocol(), ch)
-				case <-p.statsDone:
-				}
+				p.acceptUDP(dc.Protocol(), ch)
 				return
 			}
 			p.acceptTCP(ch)
@@ -69,6 +65,14 @@ func (p *Peer) acceptTCP(ch datachannel.ReadWriteCloserDeadliner) {
 	select {
 	case <-p.tcpHandlerReady:
 		p.tcpHandler(ch)
+	case <-p.statsDone:
+	}
+}
+
+func (p *Peer) acceptUDP(target string, ch datachannel.ReadWriteCloserDeadliner) {
+	select {
+	case <-p.udpHandlerReady:
+		p.udpHandler(target, ch)
 	case <-p.statsDone:
 	}
 }
@@ -119,9 +123,13 @@ func (p *Peer) attachControl(dc *webrtc.DataChannel) {
 		close(p.controlReady)
 		p.mu.Unlock()
 		if transport != nil {
-			logging.Infof("[peer] tcp_protocol=quic")
+			if transport.supportsUDP() {
+				logging.Infof("[peer] tcp_protocol=quic udp_protocol=quic")
+			} else {
+				logging.Infof("[peer] tcp_protocol=quic udp_protocol=sctp")
+			}
 			go func() {
-				if err := transport.serveTCP(p.acceptTCP); err != nil {
+				if err := transport.serve(p.acceptTCP, p.acceptUDP); err != nil {
 					select {
 					case <-p.statsDone:
 						return
@@ -218,6 +226,18 @@ func (p *Peer) OpenTCP(ctx context.Context) (datachannel.ReadWriteCloserDeadline
 }
 
 func (p *Peer) OpenUDP(ctx context.Context, target string) (datachannel.ReadWriteCloserDeadliner, error) {
+	if useQUIC(p.network, p.official != nil) {
+		select {
+		case <-p.controlReady:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-p.statsDone:
+			return nil, net.ErrClosed
+		}
+		if p.quic != nil && p.quic.supportsUDP() {
+			return p.quic.openUDP(ctx, target)
+		}
+	}
 	return p.openDatagrams(ctx, "udp", target)
 }
 

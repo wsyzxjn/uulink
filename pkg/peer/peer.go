@@ -1012,12 +1012,38 @@ func (diag *ICEDiagnostics) diagnose(report webrtc.StatsReport, mode string, pol
 	}
 }
 
+const (
+	quicDegradedLossRate  = 0.08
+	quicBloatMinRatio     = 3.0
+	quicBloatMinExcess    = 150 * time.Millisecond
+	probeDegradedMinCount = 3
+	probeDegradedTimeout  = 0.30
+)
+
+func evaluateQUICQuality(qs QUICStats, probe PathProbeStats) (delay time.Duration, stalled bool) {
+	srtt := time.Duration(qs.SmoothedRTTMs * float64(time.Millisecond))
+	minRTT := time.Duration(qs.MinRTTMs * float64(time.Millisecond))
+	if srtt > 0 {
+		delay = time.Duration(float64(srtt) * (1 + qs.LossRate*10))
+	}
+	if qs.LossRate >= quicDegradedLossRate {
+		stalled = true
+	}
+	if minRTT > 0 && srtt >= time.Duration(float64(minRTT)*quicBloatMinRatio) && srtt-minRTT >= quicBloatMinExcess {
+		stalled = true
+	}
+	if probe.Samples >= probeDegradedMinCount && float64(probe.Timeouts)/float64(probe.Samples) >= probeDegradedTimeout {
+		stalled = true
+	}
+	return delay, stalled
+}
+
 func (p *Peer) PathQuality() (delay time.Duration, stalled bool) {
 	p.mu.Lock()
-	pc, transportQUIC := p.pc, p.quic
+	pc, transportQUIC, probe := p.pc, p.quic, p.pathProbe
 	p.mu.Unlock()
 	if transportQUIC != nil {
-		return time.Duration(transportQUIC.stats().SmoothedRTTMs * float64(time.Millisecond)), false
+		return evaluateQUICQuality(transportQUIC.stats(), probe)
 	}
 	if pc == nil || pc.SCTP() == nil {
 		return 0, false
@@ -1170,6 +1196,9 @@ func (p *Peer) logConnectionStats(pc *webrtc.PeerConnection, role string) {
 	if stats.QUIC != nil {
 		transportStats = fmt.Sprintf(" tcp_protocol=quic quic_srtt=%.1fms quic_lost=%d",
 			stats.QUIC.SmoothedRTTMs, stats.QUIC.PacketsLost)
+		if stats.QUIC.LossRate > 0 {
+			transportStats += fmt.Sprintf(" quic_loss=%.1f%%", stats.QUIC.LossRate*100)
+		}
 	} else if stats.SCTP != nil {
 		transportStats = fmt.Sprintf(" sctp_cwnd=%dB sctp_rwnd=%dB sctp_srtt=%.1fms sctp_buffered=%dB",
 			stats.SCTP.CongestionWindowBytes, stats.SCTP.ReceiverWindowBytes, stats.SCTP.SmoothedRTTMs, stats.SCTP.BufferedAmountBytes)

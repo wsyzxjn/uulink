@@ -502,9 +502,8 @@ Command-specific flags:
 | `share join` | `-control-id <id>` | Controller control ID for `-confirm` | generated |
 | `share info` | `-id <id>` | Connect ID to query | - |
 
-TCP forwarding uses SCTP by default on both direct connections and TURN relays.
-Testing QUIC requires the experimental build and an explicit opt-in on both uulink peers.
-See [QUIC setup](docs/configuration.md#experimental-quic-for-tcp-forwarding) and the [other protocol experiments](docs/configuration.md#developer-notes-protocol-constants-and-experiments).
+Release binaries, Docker images, and `python3 build/quic/go.py` builds default to QUIC+BBR (TCP streams and RFC 9221 `DATAGRAM` UDP) when both peers support it, automatically falling back to SCTP for legacy peers or `-official` sessions. Plain `go build` binaries default to SCTP.
+See [QUIC and BBR transport builds](docs/configuration.md#quic-and-bbr-transport-builds) and [developer notes](docs/configuration.md#developer-notes-protocol-constants-and-experiments).
 
 `-transport relay` is a controller-only hard requirement: the controller accepts only TURN relay candidates and fails if no TURN server or relay connection is available. The serving commands have no `-transport` flag; a server-side relay requirement is represented by the signaling response, not by a local server flag.
 

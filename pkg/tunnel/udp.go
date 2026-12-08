@@ -43,8 +43,8 @@ func (t *Tunnel) serveUDP(rule Rule, socket *net.UDPConn) {
 			s := t.pool.acquireSlot(rule.SessionSlot)
 			if s != nil {
 				source = &udpSource{Buffer: packetio.NewBuffer(), address: address, socket: socket}
-				source.SetLimitSize(256 << 10)
-				source.SetLimitCount(64)
+				source.SetLimitSize(1 << 20)
+				source.SetLimitCount(512)
 				sources[address] = source
 				go func() {
 					defer s.active.Add(-1)

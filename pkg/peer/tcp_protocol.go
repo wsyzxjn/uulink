@@ -27,7 +27,9 @@ func useQUIC(network settings.Network, official bool) bool {
 
 type quicTCP interface {
 	openTCP(context.Context) (datachannel.ReadWriteCloserDeadliner, error)
-	serveTCP(func(datachannel.ReadWriteCloserDeadliner)) error
+	openUDP(context.Context, string) (datachannel.ReadWriteCloserDeadliner, error)
+	supportsUDP() bool
+	serve(func(datachannel.ReadWriteCloserDeadliner), func(string, datachannel.ReadWriteCloserDeadliner)) error
 	stats() QUICStats
 	close()
 }
@@ -35,8 +37,12 @@ type quicTCP interface {
 type QUICStats struct {
 	BytesSent     uint64  `json:"bytes_sent"`
 	BytesReceived uint64  `json:"bytes_received"`
+	PacketsSent   uint64  `json:"packets_sent,omitempty"`
 	PacketsLost   uint64  `json:"packets_lost"`
+	LossRate      float64 `json:"loss_rate,omitempty"`
 	SmoothedRTTMs float64 `json:"smoothed_rtt_ms"`
+	MinRTTMs      float64 `json:"min_rtt_ms,omitempty"`
+	Datagrams     bool    `json:"datagrams,omitempty"`
 }
 
 func supportsQUIC(desc *webrtc.SessionDescription) bool {

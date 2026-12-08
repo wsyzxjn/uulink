@@ -226,17 +226,24 @@ individual fields in `network`. Omitted fields keep their saved values.
 
 `-mapping udp/5353:53` forwards UDP datagrams. The equivalent mapping in the
 configuration editor or API has `"protocol":"udp"`, `"local_port":5353` and
-`"remote_port":53`. TCP is the default. Each UDP source gets its own unordered
-DataChannel with zero retransmissions. Empty datagrams and message boundaries
-are preserved. The target and allowed ports are checked at the receiving end.
-Each listener supports 256 concurrent UDP sources and queues up to 64 datagrams
-or 256 KiB per source. `udp_ingress_dropped` counts packets discarded locally
-when admission or queueing fails. Associations expire after the configured idle
-timeout in both directions.
+`"remote_port":53`. TCP is the default. When both peers negotiate QUIC with
+datagram support (`uulink-mux/1`), each UDP source runs over zero-retransmission
+RFC 9221 QUIC `DATAGRAM` frames (with unreliable fragmentation for oversized
+packets); otherwise it falls back to an unordered WebRTC DataChannel with zero
+retransmissions. Empty datagrams and message boundaries are preserved. The
+target and allowed ports are checked at the receiving end. Each listener
+supports 256 concurrent UDP sources and queues up to 512 datagrams or 1 MiB per
+source. `udp_ingress_dropped` counts packets discarded locally when admission
+or queueing fails. Associations expire after the configured idle timeout in both
+directions.
 
-Automatic mappings use the least busy session. On a tie, the sender estimates
-queueing delay from SCTP RTT, buffered bytes and congestion window. A session
-with pending data and a zero receive window yields to a usable path.
+Automatic mappings prefer healthy sessions and avoid stalled or degraded paths:
+on QUIC sessions the scheduler tracks windowed packet loss, RTT inflation and
+path probe timeouts, and in pools of 3 or more sessions flags extreme latency
+outliers relative to the pool median. On a tie, the sender picks the lowest
+effective delay (or estimated SCTP queueing delay). Persistently degraded
+expansion slots in auto-expanded relay pools are automatically evicted (with
+warmup, cooldown, and healthy-peer guards) and replaced with fresh allocations.
 `GET /api/tunnels` exposes each session's one-based `slot`, selected ICE packet
 counts, and the number of direct candidate pairs checked successfully or marked
 failed. The route reason identifies a server requirement, a local relay policy,
@@ -251,17 +258,20 @@ including local queues. One endpoint can enable sampling independently.
 ### QUIC and BBR transport builds
 
 Release binaries, Docker images, and local builds produced via
-`python3 build/quic/go.py build -o uulink ./cmd/uulink` include QUIC TCP
-forwarding with BBR congestion control (plus BBR pacing for SCTP fallback and
-`-official` tunnels). On these builds, `network.enable_quic` defaults to
-enabled when omitted or `null`: when both peers advertise support, each
-forwarded TCP connection uses one bidirectional QUIC stream on the selected ICE
+`python3 build/quic/go.py build -o uulink ./cmd/uulink` include QUIC TCP and
+QUIC `DATAGRAM` (RFC 9221) UDP forwarding with BBR congestion control (plus BBR
+pacing for SCTP fallback and `-official` tunnels). On these builds,
+`network.enable_quic` defaults to enabled when omitted or `null`: when both
+peers advertise support, each forwarded TCP connection uses one bidirectional
+QUIC stream and UDP flows use QUIC `DATAGRAM` frames on the selected ICE
 candidate pair, authenticated with the session's verified WebRTC certificates.
-Control and UDP forwarding continue over their WebRTC DataChannels.
+Control signaling continues over its WebRTC DataChannel.
 
 Compatibility and overrides:
 
 - A legacy or SCTP-only peer automatically falls back to SCTP without error.
+- An older QUIC peer (`uulink-tcp/1`, e.g. `v0.6.1`) still negotiates QUIC TCP
+  while UDP automatically falls back to WebRTC DataChannels.
 - `-official` tunnels always use the official SCTP FILE channel.
 - Set `"enable_quic": false` inside `network` to force SCTP on a QUIC build.
 - On a plain `go build` without the QUIC helper, omitted/`null` `enable_quic`
@@ -270,8 +280,10 @@ Compatibility and overrides:
 
 `GET /api/tunnels` reports the selected protocol in `session_stats[].tcp_protocol`,
 and periodic connection status logs print `tcp_protocol=quic quic_srtt=... quic_lost=...`
-for QUIC sessions. For QUIC sessions, `session_stats[].quic` includes wire bytes,
-lost packets, and smoothed RTT. Run the QUIC/BBR integration suite with
+(plus `quic_loss=...%` when windowed loss is nonzero) for QUIC sessions. For
+QUIC sessions, `session_stats[].quic` includes wire bytes, sent/lost packets,
+windowed loss rate, minimum and smoothed RTT, and whether QUIC datagrams were
+negotiated. Run the QUIC/BBR integration suite with
 `python3 build/quic/go.py test ./pkg/peer/...`.
 
 ### Single-stream bonding with Aggligator

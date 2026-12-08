@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
+
+	"github.com/wsyzxjn/uulink/pkg/tunnel"
 )
 
 type replySender func([]byte) error
@@ -199,5 +202,84 @@ func TestExpansionTotalSessionLimit(t *testing.T) {
 		if got != tt.want {
 			t.Fatalf("limit %d: got %d extra rooms, want %d", tt.allowed, got, tt.want)
 		}
+	}
+}
+
+func TestPoolHealthTrackerEviction(t *testing.T) {
+	tr := newPoolHealthTracker()
+	t0 := time.Date(2026, 12, 8, 6, 0, 0, 0, time.UTC)
+	evictable := map[string]bool{"exp-1": true, "exp-2": true}
+
+	// Warmup: even if exp-1 is degraded immediately, do not evict before 30s.
+	for i := range 5 {
+		now := t0.Add(time.Duration(i*5) * time.Second)
+		v := tr.evaluate(now, []tunnel.SessionHealth{
+			{ID: "primary", Slot: 1, Delay: 180 * time.Millisecond},
+			{ID: "exp-1", Slot: 2, Delay: 450 * time.Millisecond, Degraded: true, Outlier: true},
+		}, evictable)
+		if v != nil {
+			t.Fatalf("evicted during warmup at tick %d: %+v", i, v)
+		}
+	}
+
+	// If ALL sessions are degraded (ISP blip), never evict.
+	v := tr.evaluate(t0.Add(35*time.Second), []tunnel.SessionHealth{
+		{ID: "primary", Slot: 1, Degraded: true, Stalled: true},
+		{ID: "exp-1", Slot: 2, Degraded: true, Stalled: true},
+	}, evictable)
+	if v != nil {
+		t.Fatalf("evicted when zero healthy sessions remain: %+v", v)
+	}
+
+	// Primary is never evicted even when degraded past threshold.
+	trPrimary := newPoolHealthTracker()
+	for i := range 15 {
+		now := t0.Add(time.Duration(i*5) * time.Second)
+		v := trPrimary.evaluate(now, []tunnel.SessionHealth{
+			{ID: "primary", Slot: 1, Degraded: true, Stalled: true},
+			{ID: "exp-1", Slot: 2, Delay: 180 * time.Millisecond},
+		}, evictable)
+		if v != nil {
+			t.Fatalf("primary must never be evicted: %+v", v)
+		}
+	}
+
+	// Idle degraded expansion slot is evicted once warmup & 6 ticks reached.
+	v = tr.evaluate(t0.Add(40*time.Second), []tunnel.SessionHealth{
+		{ID: "primary", Slot: 1, Delay: 180 * time.Millisecond},
+		{ID: "exp-1", Slot: 2, Delay: 450 * time.Millisecond, Degraded: true, Outlier: true, ActiveStreams: 0},
+		{ID: "exp-2", Slot: 3, Delay: 450 * time.Millisecond, Degraded: true, Outlier: true, ActiveStreams: 0},
+	}, evictable)
+	if v == nil || v.ID != "exp-1" {
+		t.Fatalf("expected exp-1 to be evicted, got %+v", v)
+	}
+
+	// Cooldown prevents immediate second eviction.
+	v = tr.evaluate(t0.Add(45*time.Second), []tunnel.SessionHealth{
+		{ID: "primary", Slot: 1, Delay: 180 * time.Millisecond},
+		{ID: "exp-2", Slot: 3, Delay: 450 * time.Millisecond, Degraded: true, Outlier: true, ActiveStreams: 0},
+	}, evictable)
+	if v != nil {
+		t.Fatalf("cooldown violated: evicted %+v", v)
+	}
+
+	// Busy degraded slot waits for 12 ticks (60s) instead of 6 ticks (30s).
+	trBusy := newPoolHealthTracker()
+	for i := range 11 {
+		now := t0.Add(time.Duration(i*5) * time.Second)
+		v := trBusy.evaluate(now, []tunnel.SessionHealth{
+			{ID: "primary", Slot: 1, Delay: 180 * time.Millisecond},
+			{ID: "exp-1", Slot: 2, Degraded: true, Stalled: true, ActiveStreams: 2},
+		}, evictable)
+		if v != nil {
+			t.Fatalf("busy slot evicted prematurely at tick %d: %+v", i, v)
+		}
+	}
+	v = trBusy.evaluate(t0.Add(55*time.Second), []tunnel.SessionHealth{
+		{ID: "primary", Slot: 1, Delay: 180 * time.Millisecond},
+		{ID: "exp-1", Slot: 2, Degraded: true, Stalled: true, ActiveStreams: 2},
+	}, evictable)
+	if v == nil || v.ID != "exp-1" {
+		t.Fatalf("expected busy degraded slot to be evicted at 12th tick, got %+v", v)
 	}
 }

@@ -10,6 +10,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/datachannel"
@@ -41,9 +43,63 @@ func (p icePackets) WriteTo(buf []byte, _ net.Addr) (int, error) {
 	return p.Write(buf)
 }
 
+const (
+	quicLossMinPackets = 20
+	quicLossWindow     = 10 * time.Second
+	quicLossHold       = 30 * time.Second
+)
+
+type quicLossTracker struct {
+	mu           sync.Mutex
+	initialized  bool
+	winStartSent uint64
+	winStartLost uint64
+	winStartAt   time.Time
+	prevRate     float64
+	prevAt       time.Time
+}
+
+func (t *quicLossTracker) sample(now time.Time, sent, lost uint64) float64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.initialized {
+		t.initialized = true
+		t.winStartAt = now
+	}
+	var dSent, dLost uint64
+	if sent > t.winStartSent {
+		dSent = sent - t.winStartSent
+	}
+	if lost > t.winStartLost {
+		dLost = lost - t.winStartLost
+	}
+	if dSent >= quicLossMinPackets {
+		rate := min(1.0, float64(dLost)/float64(dSent))
+		if now.Sub(t.winStartAt) >= quicLossWindow {
+			t.prevRate = rate
+			t.prevAt = now
+			t.winStartSent = sent
+			t.winStartLost = lost
+			t.winStartAt = now
+		}
+		return rate
+	}
+	if !t.prevAt.IsZero() && now.Sub(t.prevAt) <= quicLossHold {
+		return t.prevRate
+	}
+	return 0
+}
+
 type quicSession struct {
-	conn      *quic.Conn
-	transport *quic.Transport
+	conn        *quic.Conn
+	transport   *quic.Transport
+	loss        quicLossTracker
+	muxed       bool
+	maxDatagram atomic.Int32
+	nextFlowID  atomic.Uint32
+	udpMu       sync.RWMutex
+	udpFlows    map[uint32]*quicUDPChannel
+	earlyUDP    map[uint32]*earlyUDPQueue
 }
 
 func connectQUIC(ctx context.Context, dtls *webrtc.DTLSTransport, cert *tls.Certificate, dial bool, network settings.Network) (quicTCP, error) {
@@ -55,7 +111,7 @@ func connectQUIC(ctx context.Context, dtls *webrtc.DTLSTransport, cert *tls.Cert
 	roots.AddCert(peerCert)
 	secure := &tls.Config{
 		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{"uulink-tcp/1"},
+		NextProtos:   []string{quicMuxALPN, quicTCPALPN},
 		Certificates: []tls.Certificate{*cert},
 		RootCAs:      roots,
 		ClientCAs:    roots,
@@ -67,7 +123,14 @@ func connectQUIC(ctx context.Context, dtls *webrtc.DTLSTransport, cert *tls.Cert
 		return nil, err
 	}
 	packets := icePackets{Conn: endpoint, remote: endpoint.RemoteAddr()}
-	side := &quicSession{transport: &quic.Transport{Conn: packets}}
+	side := &quicSession{
+		transport: &quic.Transport{Conn: packets},
+		udpFlows:  make(map[uint32]*quicUDPChannel),
+	}
+	side.maxDatagram.Store(defaultMaxQUICDatagram)
+	if !dial {
+		side.nextFlowID.Store(1)
+	}
 	keepAlive := time.Duration(network.KeepAliveSeconds) * time.Second
 	maxIdle := max(30*time.Second, 3*keepAlive)
 	baseWindow := uint64(max(4<<20, network.SCTPReceiveBufferBytes))
@@ -83,6 +146,7 @@ func connectQUIC(ctx context.Context, dtls *webrtc.DTLSTransport, cert *tls.Cert
 		MaxIncomingStreams:             4096,
 		InitialPacketSize:              1280,
 		DisablePathMTUDiscovery:        true,
+		EnableDatagrams:                true,
 	}
 	if dial {
 		side.conn, err = side.transport.Dial(ctx, packets.remote, secure, config)
@@ -98,10 +162,14 @@ func connectQUIC(ctx context.Context, dtls *webrtc.DTLSTransport, cert *tls.Cert
 		side.close()
 		return nil, err
 	}
+	state := side.conn.ConnectionState()
+	side.muxed = state.TLS.NegotiatedProtocol == quicMuxALPN &&
+		state.SupportsDatagrams.Local && state.SupportsDatagrams.Remote
 	return side, nil
 }
 
 func (s *quicSession) close() {
+	s.closeAllUDPFlows()
 	if s.conn != nil {
 		_ = s.conn.CloseWithError(0, "")
 	}
@@ -111,8 +179,17 @@ func (s *quicSession) close() {
 
 func (s *quicSession) stats() QUICStats {
 	stats := s.conn.ConnectionStats()
-	return QUICStats{BytesSent: stats.BytesSent, BytesReceived: stats.BytesReceived,
-		PacketsLost: stats.PacketsLost, SmoothedRTTMs: stats.SmoothedRTT.Seconds() * 1000}
+	lossRate := s.loss.sample(time.Now(), stats.PacketsSent, stats.PacketsLost)
+	return QUICStats{
+		BytesSent:     stats.BytesSent,
+		BytesReceived: stats.BytesReceived,
+		PacketsSent:   stats.PacketsSent,
+		PacketsLost:   stats.PacketsLost,
+		LossRate:      lossRate,
+		SmoothedRTTMs: stats.SmoothedRTT.Seconds() * 1000,
+		MinRTTMs:      stats.MinRTT.Seconds() * 1000,
+		Datagrams:     s.muxed,
+	}
 }
 
 func (s *quicSession) openTCP(ctx context.Context) (datachannel.ReadWriteCloserDeadliner, error) {
@@ -120,25 +197,49 @@ func (s *quicSession) openTCP(ctx context.Context) (datachannel.ReadWriteCloserD
 	if err != nil {
 		return nil, err
 	}
-	return &quicStream{Stream: stream}, nil
+	return &quicStream{Stream: stream, writeType: s.muxed}, nil
 }
 
-func (s *quicSession) serveTCP(accept func(datachannel.ReadWriteCloserDeadliner)) error {
+func (s *quicSession) serve(acceptTCP func(datachannel.ReadWriteCloserDeadliner), acceptUDP func(string, datachannel.ReadWriteCloserDeadliner)) error {
+	if s.muxed {
+		go s.receiveDatagrams()
+	}
 	for {
 		stream, err := s.conn.AcceptStream(s.conn.Context())
 		if err != nil {
 			return err
 		}
 		go func() {
-			channel := &quicStream{Stream: stream, readTarget: true}
-			defer channel.Close()
-			accept(channel)
+			if !s.muxed {
+				channel := &quicStream{Stream: stream, readTarget: true}
+				defer channel.Close()
+				acceptTCP(channel)
+				return
+			}
+			var kind [1]byte
+			if _, err := io.ReadFull(stream, kind[:]); err != nil {
+				stream.CancelRead(0)
+				_ = stream.Close()
+				return
+			}
+			switch kind[0] {
+			case quicStreamTypeTCP:
+				channel := &quicStream{Stream: stream, readTarget: true}
+				defer channel.Close()
+				acceptTCP(channel)
+			case quicStreamTypeUDP:
+				s.acceptUDPStream(stream, acceptUDP)
+			default:
+				stream.CancelRead(0)
+				_ = stream.Close()
+			}
 		}()
 	}
 }
 
 type quicStream struct {
 	*quic.Stream
+	writeType  bool
 	readTarget bool
 	readEOF    bool
 }
@@ -178,6 +279,17 @@ func (s *quicStream) WriteDataChannel(buf []byte, text bool) (int, error) {
 	if text {
 		if len(buf) == 0 || len(buf) > 65535 {
 			return 0, errors.New("invalid QUIC TCP target length")
+		}
+		if s.writeType {
+			s.writeType = false
+			frame := make([]byte, 3+len(buf))
+			frame[0] = quicStreamTypeTCP
+			binary.BigEndian.PutUint16(frame[1:3], uint16(len(buf)))
+			copy(frame[3:], buf)
+			if _, err := s.Stream.Write(frame); err != nil {
+				return 0, err
+			}
+			return len(buf), nil
 		}
 		var header [2]byte
 		binary.BigEndian.PutUint16(header[:], uint16(len(buf)))
