@@ -97,12 +97,16 @@ func isPermanentError(err error) bool {
 	return errors.As(err, &response) && response.Permanent()
 }
 
+// healthyAttemptAfter is how long an attempt must remain ready before a later
+// drop resets the reconnect backoff counter. An attempt that hangs during
+// startup or API calls without ever becoming ready must keep backing off.
+var healthyAttemptAfter = time.Minute
+
+// sleepRecovery is overridden in tests to observe backoff delays without
+// sleeping in real time.
+var sleepRecovery = waitRecovery
+
 func recoverTunnelContext(ctx context.Context, onEvent func(status string, err error), run func(context.Context, func()) error) error {
-	ready := func() {
-		if onEvent != nil {
-			onEvent("running", nil)
-		}
-	}
 	for attempt := 0; ; attempt++ {
 		if onEvent != nil {
 			if attempt == 0 {
@@ -111,7 +115,14 @@ func recoverTunnelContext(ctx context.Context, onEvent func(status string, err e
 				onEvent("reconnecting", nil)
 			}
 		}
-		start := time.Now()
+		var readyAt atomic.Int64
+		ready := func() {
+			if readyAt.CompareAndSwap(0, time.Now().UnixNano()) {
+				if onEvent != nil {
+					onEvent("running", nil)
+				}
+			}
+		}
 		err := run(ctx, ready)
 		if err == nil || ctx.Err() != nil {
 			if onEvent != nil {
@@ -125,7 +136,7 @@ func recoverTunnelContext(ctx context.Context, onEvent func(status string, err e
 			}
 			return err
 		}
-		if time.Since(start) > time.Minute {
+		if at := readyAt.Load(); at != 0 && time.Since(time.Unix(0, at)) >= healthyAttemptAfter {
 			attempt = 0
 		}
 		delay := recoveryDelayForError(err, attempt)
@@ -133,7 +144,7 @@ func recoverTunnelContext(ctx context.Context, onEvent func(status string, err e
 			onEvent("reconnecting", err)
 		}
 		logging.Warnf("[recovery] %v; reconnecting in %s", err, delay.Round(time.Millisecond))
-		if !waitRecovery(ctx, delay) {
+		if !sleepRecovery(ctx, delay) {
 			if onEvent != nil {
 				onEvent("stopped", nil)
 			}

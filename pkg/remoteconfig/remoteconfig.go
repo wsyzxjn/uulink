@@ -78,6 +78,22 @@ func Fetch(rawURL string, timeout time.Duration) (*RemoteShareConfig, error) {
 	return FetchContext(context.Background(), rawURL, timeout)
 }
 
+// newDefaultClient creates an HTTP client for one-shot remote config fetch or
+// publish operations without reusing or polluting http.DefaultTransport.
+func newDefaultClient(timeout time.Duration) *http.Client {
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{Proxy: http.ProxyFromEnvironment}
+	}
+	transport.DisableKeepAlives = true
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+	}
+}
+
 // FetchContext loads a remote configuration and allows callers to cancel an
 // in-flight HTTP request. The timeout remains an upper bound for compatibility
 // with Fetch; ctx cancellation takes precedence.
@@ -85,7 +101,7 @@ func FetchContext(ctx context.Context, rawURL string, timeout time.Duration) (*R
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	return FetchWithClientContext(ctx, &http.Client{Timeout: timeout}, rawURL)
+	return FetchWithClientContext(ctx, newDefaultClient(timeout), rawURL)
 }
 
 // FetchWithClient loads a RemoteShareConfig using the specified HTTP client.
@@ -105,7 +121,7 @@ func FetchWithClientContext(ctx context.Context, client *http.Client, rawURL str
 		return nil, err
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+		client = newDefaultClient(10 * time.Second)
 	}
 
 	var data []byte
@@ -178,7 +194,7 @@ func PublishContext(ctx context.Context, publishURL, secret string, cfg *RemoteS
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	return PublishWithClientContext(ctx, &http.Client{Timeout: timeout}, publishURL, secret, cfg)
+	return PublishWithClientContext(ctx, newDefaultClient(timeout), publishURL, secret, cfg)
 }
 
 // PublishWithClient sends share config using the specified HTTP client.
@@ -198,7 +214,7 @@ func PublishWithClientContext(ctx context.Context, client *http.Client, publishU
 		return err
 	}
 	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+		client = newDefaultClient(10 * time.Second)
 	}
 
 	data, err := json.MarshalIndent(cfg, "", "  ")

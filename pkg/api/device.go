@@ -225,6 +225,7 @@ func (c *Client) reportRequest(ctx context.Context, method, baseURL, path, repor
 
 	resp, err := c.http.Do(req)
 	if err != nil {
+		c.resetConnectionsAfterError(ctx)
 		return nil, fmt.Errorf("report http do: %w", err)
 	}
 	defer resp.Body.Close()

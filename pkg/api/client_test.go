@@ -6,10 +6,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/wsyzxjn/uulink/pkg/auth"
 )
@@ -160,5 +164,233 @@ func TestTypedUserAndDeviceResponses(t *testing.T) {
 	}
 	if len(devices) != 1 || devices[0].DeviceID != "d1" || devices[0].Platform != 4 {
 		t.Fatalf("devices = %+v", devices)
+	}
+}
+
+type blackholeProxy struct {
+	listener net.Listener
+	target   string
+
+	mu        sync.Mutex
+	conns     []*proxiedConn
+	done      chan struct{}
+	closeOnce sync.Once
+	accepted  atomic.Int32
+}
+
+type proxiedConn struct {
+	client     net.Conn
+	server     net.Conn
+	blackholed atomic.Bool
+}
+
+func startBlackholeProxy(t *testing.T, targetAddr string) *blackholeProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen proxy: %v", err)
+	}
+	p := &blackholeProxy{
+		listener: ln,
+		target:   targetAddr,
+		done:     make(chan struct{}),
+	}
+	go p.acceptLoop()
+	t.Cleanup(p.Close)
+	return p
+}
+
+func (p *blackholeProxy) Addr() string {
+	return p.listener.Addr().String()
+}
+
+func (p *blackholeProxy) acceptLoop() {
+	for {
+		clientConn, err := p.listener.Accept()
+		if err != nil {
+			return
+		}
+		serverConn, err := net.Dial("tcp", p.target)
+		if err != nil {
+			_ = clientConn.Close()
+			continue
+		}
+		p.accepted.Add(1)
+		pc := &proxiedConn{client: clientConn, server: serverConn}
+		p.mu.Lock()
+		p.conns = append(p.conns, pc)
+		p.mu.Unlock()
+		go p.bridge(pc)
+	}
+}
+
+func (p *blackholeProxy) bridge(pc *proxiedConn) {
+	defer func() {
+		_ = pc.server.Close()
+		_ = pc.client.Close()
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := pc.client.Read(buf)
+			if n > 0 && !pc.blackholed.Load() {
+				if _, werr := pc.server.Write(buf[:n]); werr != nil && !pc.blackholed.Load() {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := pc.server.Read(buf)
+			if n > 0 && !pc.blackholed.Load() {
+				if _, werr := pc.client.Write(buf[:n]); werr != nil {
+					return
+				}
+			}
+			if err != nil {
+				if pc.blackholed.Load() {
+					// Keep the client side open without FIN/RST to emulate a
+					// silently blackholed TCP flow until test cleanup.
+					<-p.done
+				}
+				return
+			}
+		}
+	}()
+	wg.Wait()
+}
+
+func (p *blackholeProxy) BlackholeExisting() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, pc := range p.conns {
+		pc.blackholed.Store(true)
+		_ = pc.server.Close()
+	}
+}
+
+func (p *blackholeProxy) Close() {
+	p.closeOnce.Do(func() {
+		close(p.done)
+		_ = p.listener.Close()
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for _, pc := range p.conns {
+			_ = pc.server.Close()
+			_ = pc.client.Close()
+		}
+	})
+}
+
+func newProxiedHTTP2TestServer(t *testing.T) (*httptest.Server, *blackholeProxy, *atomic.Int32) {
+	t.Helper()
+	var protoMajor atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		protoMajor.Store(int32(r.ProtoMajor))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"data":{"ok":true}}`))
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	t.Cleanup(server.Close)
+
+	proxy := startBlackholeProxy(t, server.Listener.Addr().String())
+	return server, proxy, &protoMajor
+}
+
+func TestDoContextRecoversFromBlackholedHTTP2Connection(t *testing.T) {
+	server, proxy, protoMajor := newProxiedHTTP2TestServer(t)
+
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	transport.ForceAttemptHTTP2 = true
+	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, network, proxy.Addr())
+	}
+
+	client := NewClientWithOptions(&auth.Config{}, ClientOptions{
+		BaseURL: server.URL,
+		HTTPClient: &http.Client{
+			Timeout:   250 * time.Millisecond,
+			Transport: transport,
+		},
+	})
+
+	if _, err := client.DoContext(context.Background(), http.MethodPost, "/api/v2/room/join/share/by_code", map[string]string{}); err != nil {
+		t.Fatalf("initial DoContext() failed: %v", err)
+	}
+	if got := protoMajor.Load(); got != 2 {
+		t.Fatalf("negotiated HTTP/%d, want HTTP/2", got)
+	}
+
+	// Blackhole the established HTTP/2 connection without closing it.
+	proxy.BlackholeExisting()
+
+	if _, err := client.DoContext(context.Background(), http.MethodPost, "/api/v2/room/join/share/by_code", map[string]string{}); err == nil {
+		t.Fatal("DoContext() on blackholed connection succeeded, want timeout")
+	}
+
+	// The timeout must have evicted the blackholed connection so the next
+	// retry dials a fresh TCP connection and succeeds immediately.
+	if _, err := client.DoContext(context.Background(), http.MethodPost, "/api/v2/room/join/share/by_code", map[string]string{}); err != nil {
+		t.Fatalf("retry DoContext() after blackhole failed: %v", err)
+	}
+	if got := proxy.accepted.Load(); got < 2 {
+		t.Fatalf("proxy accepted %d connections, want >= 2 after recovery", got)
+	}
+}
+
+func TestHTTP2HealthCheckClosesBlackholedConnectionBeforeClientTimeout(t *testing.T) {
+	server, proxy, protoMajor := newProxiedHTTP2TestServer(t)
+
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	transport.ForceAttemptHTTP2 = true
+	transport.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout:  120 * time.Millisecond,
+		PingTimeout:      120 * time.Millisecond,
+		WriteByteTimeout: 200 * time.Millisecond,
+	}
+	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, network, proxy.Addr())
+	}
+
+	client := NewClientWithOptions(&auth.Config{}, ClientOptions{
+		BaseURL: server.URL,
+		HTTPClient: &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: transport,
+		},
+	})
+
+	if _, err := client.DoContext(context.Background(), http.MethodPost, "/api/v2/room/join/share/by_code", map[string]string{}); err != nil {
+		t.Fatalf("initial DoContext() failed: %v", err)
+	}
+	if got := protoMajor.Load(); got != 2 {
+		t.Fatalf("negotiated HTTP/%d, want HTTP/2", got)
+	}
+
+	proxy.BlackholeExisting()
+
+	start := time.Now()
+	if _, err := client.DoContext(context.Background(), http.MethodPost, "/api/v2/room/join/share/by_code", map[string]string{}); err == nil {
+		t.Fatal("DoContext() on blackholed connection succeeded, want error")
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("blackholed HTTP/2 request took %v, want PING health check to fail well before 10s Client.Timeout", elapsed)
+	}
+
+	if _, err := client.DoContext(context.Background(), http.MethodPost, "/api/v2/room/join/share/by_code", map[string]string{}); err != nil {
+		t.Fatalf("retry DoContext() after PING teardown failed: %v", err)
 	}
 }

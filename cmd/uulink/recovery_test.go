@@ -270,3 +270,52 @@ func TestRecoverTunnelStopsOnInterrupt(t *testing.T) {
 		t.Fatalf("run called %d times, want 1", calls)
 	}
 }
+
+func TestRecoverTunnelBackoffOnlyResetsAfterReadySession(t *testing.T) {
+	prevHealthy := healthyAttemptAfter
+	prevSleep := sleepRecovery
+	healthyAttemptAfter = 15 * time.Millisecond
+	var delays []time.Duration
+	sleepRecovery = func(ctx context.Context, d time.Duration) bool {
+		delays = append(delays, d)
+		return ctx.Err() == nil
+	}
+	t.Cleanup(func() {
+		healthyAttemptAfter = prevHealthy
+		sleepRecovery = prevSleep
+	})
+
+	// Two slow failures that never become ready must keep backing off
+	// instead of resetting attempt to 0 just because they lasted > threshold.
+	calls := 0
+	err := recoverTunnelContext(t.Context(), nil, func(_ context.Context, ready func()) error {
+		calls++
+		switch calls {
+		case 1, 2:
+			time.Sleep(25 * time.Millisecond)
+			return errors.New("api timeout")
+		case 3:
+			ready()
+			time.Sleep(25 * time.Millisecond)
+			return errTransportLost
+		default:
+			return nil
+		}
+	})
+	if err != nil {
+		t.Fatalf("recoverTunnelContext() = %v, want nil", err)
+	}
+	if len(delays) != 3 {
+		t.Fatalf("recorded %d delays (%v), want 3", len(delays), delays)
+	}
+	// Attempt 0: ~1s, Attempt 1 (still unready): ~2s, Attempt after healthy ready session: reset to ~1s.
+	if delays[0] < time.Second || delays[0] > 1500*time.Millisecond {
+		t.Fatalf("delay[0] = %v, want ~1s", delays[0])
+	}
+	if delays[1] < 2*time.Second || delays[1] > 2500*time.Millisecond {
+		t.Fatalf("delay[1] = %v, want ~2s (backoff must not reset on slow unready failure)", delays[1])
+	}
+	if delays[2] < time.Second || delays[2] > 1500*time.Millisecond {
+		t.Fatalf("delay[2] = %v, want ~1s (backoff should reset after healthy ready session)", delays[2])
+	}
+}

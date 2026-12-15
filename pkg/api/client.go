@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wsyzxjn/uulink/pkg/auth"
@@ -117,13 +119,132 @@ func NewClientWithOptions(cfg *auth.Config, options ClientOptions) *Client {
 		if timeout == 0 {
 			timeout = settings.Defaults().APITimeoutSeconds
 		}
-		httpClient = &http.Client{Timeout: time.Duration(timeout) * time.Second, Jar: jar}
+		httpClient = &http.Client{
+			Timeout:   time.Duration(timeout) * time.Second,
+			Jar:       jar,
+			Transport: newResettableTransport(newDefaultTransport()),
+		}
+	} else if tr, ok := httpClient.Transport.(*http.Transport); ok {
+		cloned := *httpClient
+		cloned.Transport = newResettableTransport(tr)
+		httpClient = &cloned
 	}
 	return &Client{
 		cfg:     cfg,
 		http:    httpClient,
 		baseURL: baseURL,
 	}
+}
+
+// resettableTransport wraps an *http.Transport so a client can atomically swap
+// in a clean connection pool after a timeout or transport error. Calling
+// CloseIdleConnections alone is not enough for HTTP/2: right after
+// http.Client.Timeout fires, Go's http2.ClientConn may still hold the canceled
+// stream during async cleanup, causing closeIfIdle to skip the dead socket so
+// the next retry multiplexes onto the same blackholed TCP connection.
+type resettableTransport struct {
+	mu        sync.RWMutex
+	transport *http.Transport
+}
+
+func newResettableTransport(base *http.Transport) *resettableTransport {
+	return &resettableTransport{transport: base}
+}
+
+func (r *resettableTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.mu.RLock()
+	tr := r.transport
+	r.mu.RUnlock()
+	return tr.RoundTrip(req)
+}
+
+func (r *resettableTransport) Reset() {
+	r.mu.Lock()
+	old := r.transport
+	r.transport = old.Clone()
+	r.mu.Unlock()
+	old.CloseIdleConnections()
+}
+
+func (r *resettableTransport) CloseIdleConnections() {
+	r.mu.RLock()
+	tr := r.transport
+	r.mu.RUnlock()
+	tr.CloseIdleConnections()
+}
+
+func (r *resettableTransport) current() *http.Transport {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.transport
+}
+
+const (
+	defaultDialTimeout       = 15 * time.Second
+	defaultKeepAliveIdle     = 15 * time.Second
+	defaultKeepAliveInterval = 5 * time.Second
+	defaultKeepAliveCount    = 3
+	defaultIdleConnTimeout   = 30 * time.Second
+	defaultHTTP2SendPing     = 15 * time.Second
+	defaultHTTP2PingTimeout  = 10 * time.Second
+	defaultHTTP2WriteTimeout = 10 * time.Second
+)
+
+// newDefaultTransport returns an isolated transport with TCP keepalives,
+// shorter idle connection lifetime than typical NAT timeouts, and HTTP/2 PING
+// health checks so a silently blackholed connection is torn down promptly
+// instead of stalling every recovery retry on the same pooled socket.
+func newDefaultTransport() *http.Transport {
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: time.Second,
+		}
+	}
+	dialer := &net.Dialer{
+		Timeout: defaultDialTimeout,
+		KeepAliveConfig: net.KeepAliveConfig{
+			Enable:   true,
+			Idle:     defaultKeepAliveIdle,
+			Interval: defaultKeepAliveInterval,
+			Count:    defaultKeepAliveCount,
+		},
+	}
+	transport.DialContext = dialer.DialContext
+	transport.IdleConnTimeout = defaultIdleConnTimeout
+	transport.HTTP2 = &http.HTTP2Config{
+		SendPingTimeout:  defaultHTTP2SendPing,
+		PingTimeout:      defaultHTTP2PingTimeout,
+		WriteByteTimeout: defaultHTTP2WriteTimeout,
+	}
+	return transport
+}
+
+// ResetConnections drops pooled connections on the underlying HTTP client so
+// the next request dials a fresh TCP/TLS connection instead of reusing a
+// half-open or blackholed socket.
+func (c *Client) ResetConnections() {
+	if c == nil || c.http == nil {
+		return
+	}
+	if rt, ok := c.http.Transport.(*resettableTransport); ok {
+		rt.Reset()
+		return
+	}
+	c.http.CloseIdleConnections()
+}
+
+func (c *Client) resetConnectionsAfterError(ctx context.Context) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	c.ResetConnections()
 }
 
 func (c *Client) withConfig(cfg *auth.Config) *Client {
@@ -177,6 +298,7 @@ func (c *Client) DoContext(ctx context.Context, method, path string, body any) (
 
 	resp, err := c.http.Do(req)
 	if err != nil {
+		c.resetConnectionsAfterError(ctx)
 		return nil, fmt.Errorf("http do: %w", err)
 	}
 	defer resp.Body.Close()
