@@ -374,7 +374,7 @@ func doMultiSessionController(ctx context.Context, client *api.Client, cfg *auth
 		return err
 	}
 	if len(shares) > cfg.Network.SessionLimit {
-		return fmt.Errorf("share count exceeds network.session_limit")
+		return permanent(fmt.Errorf("share count exceeds network.session_limit"))
 	}
 	logging.Infof("starting multi-session controller with %d sessions", len(shares))
 	pool := tunnel.NewSessionPool(len(shares), nil)
@@ -566,7 +566,7 @@ func doMultiSessionUnboundGuestServe(ctx context.Context, cfg *auth.Config, rule
 		return err
 	}
 	if targetSessions > cfg.Network.SessionLimit {
-		return fmt.Errorf("session count exceeds network.session_limit")
+		return permanent(fmt.Errorf("session count exceeds network.session_limit"))
 	}
 	hostname, err := cfg.EffectiveHostname()
 	if err != nil {
@@ -611,6 +611,9 @@ func doMultiSessionUnboundGuestServe(ctx context.Context, cfg *auth.Config, rule
 	}
 
 	publish := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if roomFile != "" {
 			if err := saveMultiGuestShareFile(roomFile, shares); err != nil {
 				return permanent(fmt.Errorf("save multi guest share file: %w", err))
@@ -669,30 +672,15 @@ func startPooledGuestServer(ctx context.Context, client *api.Client, cfg *auth.C
 		return nil, nil, err
 	}
 	rt := &sessionRuntime{id: sessionID, sig: sig, done: make(chan struct{})}
-	rt.cleanup = func() { pool.RemoveSession(sessionID) }
-
-	if _, err := client.GuestSetDeviceControllableContext(ctx, guestSession, true); err != nil {
-		rt.close()
-		return nil, nil, fmt.Errorf("set guest device controllable: %w", err)
+	ctx, cancel := context.WithCancel(ctx)
+	rt.cleanup = func() {
+		cancel()
+		pool.RemoveSession(sessionID)
 	}
-	share, err := waitForGuestConnectID(client, guestSession)
+	share, err := prepareGuestShare(ctx, client, guestSession, shareOptions)
 	if err != nil {
 		rt.close()
-		return nil, nil, fmt.Errorf("get guest share info: %w", err)
-	}
-	share, err = ensureGuestShareCode(client, guestSession, share, shareOptions)
-	if err != nil {
-		rt.close()
-		return nil, nil, fmt.Errorf("prepare guest share code: %w", err)
-	}
-	controlModeID := shareOptions.ControlID
-	if controlModeID == "" {
-		controlModeID = share.ConnectID
-	}
-	if _, err := client.GuestShareUploadControlMode(guestSession,
-		api.NewGuestShareUploadControlModeRequest(controlModeID, true, shareOptions.AuthMode)); err != nil {
-		rt.close()
-		return nil, nil, fmt.Errorf("upload guest control mode: %w", err)
+		return nil, nil, err
 	}
 
 	// currentShare is only touched by the push worker, in arrival order.
@@ -720,7 +708,7 @@ func startPooledGuestServer(ctx context.Context, client *api.Client, cfg *auth.C
 		// Several API round trips follow; the queue keeps them off the
 		// signaling read loop and in arrival order.
 		if err := pushes.submit(pushQueueKey(push.Type, push.Data.ControlID), func() {
-			handlePooledPush(client, guestSession, sessionID, push.Type, push.Data.ControlID, push.Data.Salt, &currentShare, shareOptions)
+			handlePooledPush(ctx, client, guestSession, sessionID, push.Type, push.Data.ControlID, push.Data.Salt, &currentShare, shareOptions)
 		}); err != nil {
 			logging.Warnf("[%s] bmsg_push queue rejected: type=%q control_id_len=%d err=%v", sessionID, push.Type, len(push.Data.ControlID), err)
 		}
@@ -742,7 +730,7 @@ func startPooledGuestServer(ctx context.Context, client *api.Client, cfg *auth.C
 	})
 
 	if room.ReportURL != "" && room.ReportToken != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		if _, err := client.ReportIPContext(ctx, room); err != nil {
 			logging.Debugf("[%s] report relay IP: %v", sessionID, err)
@@ -755,16 +743,16 @@ func startPooledGuestServer(ctx context.Context, client *api.Client, cfg *auth.C
 	return rt, share, nil
 }
 
-func handlePooledPush(client *api.Client, guestSession *api.GuestSession, sessionID, pushType, controlID, salt string, currentShare **api.GuestShareInfo, shareOptions guestShareOptions) {
+func handlePooledPush(ctx context.Context, client *api.Client, guestSession *api.GuestSession, sessionID, pushType, controlID, salt string, currentShare **api.GuestShareInfo, shareOptions guestShareOptions) {
 	switch pushType {
 	case "remote_control":
-		updatedShare, err := uploadGuestShareCode(client, guestSession, *currentShare, controlID, salt, shareOptions)
+		updatedShare, err := uploadGuestShareCode(ctx, client, guestSession, *currentShare, controlID, salt, shareOptions)
 		if err != nil {
 			logging.Errorf("[%s] upload remote-control guest share sign failed: %v", sessionID, err)
 			return
 		}
 		*currentShare = updatedShare
-		if _, err := client.GuestShareConfirmation(guestSession, &api.GuestShareConfirmationRequest{
+		if _, err := client.GuestShareConfirmationContext(ctx, guestSession, &api.GuestShareConfirmationRequest{
 			ControlID:    controlID,
 			AllowControl: true,
 			NeedPassword: shareOptions.AuthMode != api.ShareAuthCustom,
@@ -774,13 +762,13 @@ func handlePooledPush(client *api.Client, guestSession *api.GuestSession, sessio
 		}
 		logging.Infof("[%s] remote control confirmed", sessionID)
 	case "get_control_mode":
-		updatedShare, err := uploadGuestShareCode(client, guestSession, *currentShare, controlID, salt, shareOptions)
+		updatedShare, err := uploadGuestShareCode(ctx, client, guestSession, *currentShare, controlID, salt, shareOptions)
 		if err != nil {
 			logging.Errorf("[%s] upload pushed guest share sign failed: %v", sessionID, err)
 			return
 		}
 		*currentShare = updatedShare
-		if _, err := client.GuestShareUploadControlMode(guestSession,
+		if _, err := client.GuestShareUploadControlModeContext(ctx, guestSession,
 			api.NewGuestShareUploadControlModeRequest(controlID, true, shareOptions.AuthMode)); err != nil {
 			logging.Errorf("[%s] upload pushed control mode failed: %v", sessionID, err)
 		}
@@ -818,10 +806,16 @@ func loadGuestShareFile(path string) ([]*api.GuestShareInfo, error) {
 		}
 		infos = []guestShareFileInfo{single}
 	}
+	if len(infos) == 0 {
+		return nil, errors.New("guest share file is empty")
+	}
 	shares := make([]*api.GuestShareInfo, 0, len(infos))
 	for _, info := range infos {
 		if info.ConnectID == "" {
 			return nil, errors.New("guest share file entry has no connect_id")
+		}
+		if info.ConnectCode == "" {
+			return nil, errors.New("guest share file entry has no connect_code")
 		}
 		shares = append(shares, &api.GuestShareInfo{
 			ConnectID:     info.ConnectID,

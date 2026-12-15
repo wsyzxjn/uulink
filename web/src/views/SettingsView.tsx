@@ -10,7 +10,13 @@ import {
   Sliders,
   UserCheck,
 } from "lucide-react";
-import type { AccountInfo, ConfigPayload, DashboardStatus } from "@/types/uulink";
+import type {
+  AccountInfo,
+  ConfigPayload,
+  ConfigUpdate,
+  DashboardStatus,
+  NetworkSettings,
+} from "@/types/uulink";
 import { copyToClipboard } from "@/lib/format";
 import { UUButton, UUInput, UUSelect, toast } from "@/components/ui/Primitives";
 
@@ -18,7 +24,7 @@ interface SettingsViewProps {
   status: DashboardStatus | null;
   account: AccountInfo | null;
   config: ConfigPayload | null;
-  onSaveConfig: (next: ConfigPayload) => Promise<void>;
+  onSaveConfig: (changes: ConfigUpdate) => Promise<void>;
   onOpenLogin: () => void;
   onLogout: () => Promise<void>;
   onRefreshAccount: () => Promise<void>;
@@ -46,7 +52,7 @@ function extractSettingsState(config: ConfigPayload | null, statusLevel?: string
     hostname: config?.hostname || "",
     platform: String(config?.platform || 0),
     sessionMode: (config?.session_mode === "manual" ? "manual" : "auto") as "auto" | "manual",
-    sessions: String(config?.sessions || 4),
+    sessions: String(config?.sessions ?? 4),
     logLevel,
     sessionLimit: String(config?.network?.session_limit || 16),
     apiTimeout: String(config?.network?.api_timeout_seconds || 60),
@@ -98,23 +104,30 @@ export function SettingsView({
     if (!config) return;
     setSaving(true);
     try {
-      const udpBytes = Math.max(1, Number(form.udpBufferMB) || 4) * 1024 * 1024;
-      await onSaveConfig({
-        ...config,
-        hostname: form.hostname.trim(),
-        platform: Number(form.platform) || 0,
-        session_mode: form.sessionMode,
-        sessions: Math.max(1, Number(form.sessions) || 4),
-        log_level: form.logLevel,
-        network: {
-          ...config.network,
-          session_limit: Math.min(64, Math.max(1, Number(form.sessionLimit) || 16)),
-          api_timeout_seconds: Math.max(5, Number(form.apiTimeout) || 60),
-          transport_timeout_seconds: Math.max(5, Number(form.transportTimeout) || 30),
-          keepalive_seconds: Math.max(5, Number(form.keepaliveSec) || 30),
-          udp_buffer_bytes: udpBytes,
-        },
-      });
+      const changes: ConfigUpdate = {};
+      if (form.hostname !== baseline.hostname) changes.hostname = form.hostname.trim();
+      if (form.platform !== baseline.platform) changes.platform = Number(form.platform);
+      if (form.logLevel !== baseline.logLevel) changes.log_level = form.logLevel;
+      if (form.sessionMode !== baseline.sessionMode) changes.session_mode = form.sessionMode;
+      if (form.sessions !== baseline.sessions) changes.sessions = Number(form.sessions);
+      const network: NetworkSettings = {};
+      if (form.sessionLimit !== baseline.sessionLimit) {
+        network.session_limit = Number(form.sessionLimit);
+      }
+      if (form.apiTimeout !== baseline.apiTimeout) {
+        network.api_timeout_seconds = Number(form.apiTimeout);
+      }
+      if (form.transportTimeout !== baseline.transportTimeout) {
+        network.transport_timeout_seconds = Number(form.transportTimeout);
+      }
+      if (form.keepaliveSec !== baseline.keepaliveSec) {
+        network.keepalive_seconds = Number(form.keepaliveSec);
+      }
+      if (form.udpBufferMB !== baseline.udpBufferMB) {
+        network.udp_buffer_bytes = Number(form.udpBufferMB) * 1024 * 1024;
+      }
+      if (Object.keys(network).length) changes.network = network;
+      await onSaveConfig(changes);
     } finally {
       setSaving(false);
     }
@@ -271,7 +284,7 @@ export function SettingsView({
                 <UUInput
                   type="number"
                   min={1}
-                  max={64}
+                  max={Number(form.sessionLimit) || 16}
                   value={form.sessions}
                   onChange={(event) => updateForm({ sessions: event.target.value })}
                   className="font-mono-code"

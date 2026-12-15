@@ -30,7 +30,7 @@ func doServe(ctx context.Context, client *api.Client, cfg *auth.Config, rules []
 	if err != nil {
 		return fmt.Errorf("register controlled device: %w", err)
 	}
-	if err := updateTunnelConfig(configPath, func(saved *auth.Config) {
+	if err := updateTunnelConfig(ctx, configPath, func(saved *auth.Config) {
 		if saved.ClientID == previousClientID && saved.UserID == cfg.UserID && saved.Identity().Platform == identity.Platform {
 			saved.ClientID = identity.ClientID
 			saved.DeviceID = identity.DeviceID
@@ -89,7 +89,7 @@ func doUnboundGuestServe(ctx context.Context, client *api.Client, cfg *auth.Conf
 	if err != nil {
 		return fmt.Errorf("create unbound guest: %w", err)
 	}
-	if err := saveUnboundIdentity(shareOptions.ConfigPath, identity); err != nil {
+	if err := saveUnboundIdentity(ctx, shareOptions.ConfigPath, identity); err != nil {
 		return fmt.Errorf("save unbound device identity: %w", err)
 	}
 	logging.Debugf("unbound guest identity ready")
@@ -102,7 +102,12 @@ func doUnboundGuestServe(ctx context.Context, client *api.Client, cfg *auth.Conf
 }
 
 func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules []tunnel.Rule, room *api.RoomConnectionInfo, roomFile string, guestSession *api.GuestSession, shareOptions guestShareOptions, policy tunnel.SecurityPolicy, targetSessions int, official *peer.OfficialChannels, onReady func()) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if roomFile != "" {
@@ -131,24 +136,9 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 	var share *api.GuestShareInfo
 	pushes := newPushQueue(sig.Done())
 	if guestSession != nil {
-		if _, err := client.GuestSetDeviceControllableContext(ctx, guestSession, true); err != nil {
-			return fmt.Errorf("set guest device controllable: %w", err)
-		}
-		share, err = waitForGuestConnectID(client, guestSession)
+		share, err = prepareGuestShare(ctx, client, guestSession, shareOptions)
 		if err != nil {
-			return fmt.Errorf("get guest share info: %w", err)
-		}
-		share, err = ensureGuestShareCode(client, guestSession, share, shareOptions)
-		if err != nil {
-			return fmt.Errorf("prepare guest share code: %w", err)
-		}
-		controlModeID := shareOptions.ControlID
-		if controlModeID == "" {
-			controlModeID = share.ConnectID
-		}
-		if _, err := client.GuestShareUploadControlMode(guestSession,
-			api.NewGuestShareUploadControlModeRequest(controlModeID, true, shareOptions.AuthMode)); err != nil {
-			return fmt.Errorf("upload guest control mode: %w", err)
+			return err
 		}
 	}
 
@@ -184,7 +174,7 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 			defer shareMu.Unlock()
 			switch push.Type {
 			case "remote_control":
-				updatedShare, err := uploadGuestShareCode(client, guestSession, share, push.Data.ControlID, push.Data.Salt, shareOptions)
+				updatedShare, err := uploadGuestShareCode(ctx, client, guestSession, share, push.Data.ControlID, push.Data.Salt, shareOptions)
 				if err != nil {
 					logging.Errorf("upload remote-control guest share sign failed: %v", err)
 					return
@@ -195,7 +185,7 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 						logging.Errorf("update remote-control guest share file failed: %v", err)
 					}
 				}
-				_, err = client.GuestShareConfirmation(guestSession, &api.GuestShareConfirmationRequest{
+				_, err = client.GuestShareConfirmationContext(ctx, guestSession, &api.GuestShareConfirmationRequest{
 					ControlID:    push.Data.ControlID,
 					AllowControl: true,
 					NeedPassword: shareOptions.AuthMode != api.ShareAuthCustom,
@@ -208,14 +198,14 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 
 			case "get_control_mode":
 				logging.Debugf("get_control_mode received")
-				updatedShare, err := uploadGuestShareCode(client, guestSession, share, push.Data.ControlID, push.Data.Salt, shareOptions)
+				updatedShare, err := uploadGuestShareCode(ctx, client, guestSession, share, push.Data.ControlID, push.Data.Salt, shareOptions)
 				if err != nil {
 					logging.Errorf("upload pushed guest share sign failed: %v", err)
 					return
 				}
 				share = updatedShare
 				controlModeRequest := api.NewGuestShareUploadControlModeRequest(push.Data.ControlID, true, shareOptions.AuthMode)
-				if _, err := client.GuestShareUploadControlMode(guestSession, controlModeRequest); err != nil {
+				if _, err := client.GuestShareUploadControlModeContext(ctx, guestSession, controlModeRequest); err != nil {
 					logging.Errorf("upload pushed control mode failed: %v", err)
 				} else {
 					logging.Debugf("uploaded pushed control mode")
@@ -241,6 +231,9 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 		shareMu.Lock()
 		current := *share
 		shareMu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if roomFile != "" {
 			if err := saveGuestShareFile(roomFile, &current); err != nil {
 				return fmt.Errorf("save guest share file: %w", err)
@@ -257,7 +250,7 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 			shareOptions.OnShareReady(current.ConnectID, current.ConnectCode)
 		}
 		if shareOptions.ConfigPath != "" && (cfg.ShareID != current.ConnectID || cfg.CustomCode != shareOptions.CustomCode) {
-			if err := updateTunnelConfig(shareOptions.ConfigPath, func(saved *auth.Config) {
+			if err := updateTunnelConfig(ctx, shareOptions.ConfigPath, func(saved *auth.Config) {
 				if saved.ShareID == cfg.ShareID {
 					saved.ShareID = current.ConnectID
 				}
@@ -307,8 +300,9 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 	if official != nil {
 		official.OnFrame(tun.UseOfficialMapping(official.SendFrame, false))
 	} else {
-		serveExpand := serveExpandRequests(p, targetSessions-1, newExpansionMinter(cfg, tun, pool, expandSet, shareOptions, policy))
-		p.OnControlMessage(serveExpand)
+		maxExtra := max(0, min(targetSessions, cfg.Network.SessionLimit)-1)
+		mint := newExpansionMinter(cfg, tun, pool, expandSet, maxExtra, shareOptions, policy)
+		p.OnControlMessage(serveExpandRequests(p, maxExtra, mint))
 	}
 	runErr := make(chan error, 1)
 	monitorPrimary(expandSet.ctx, p, runErr)
@@ -374,10 +368,33 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 	}
 }
 
-func waitForGuestConnectID(client *api.Client, session *api.GuestSession) (*api.GuestShareInfo, error) {
+func prepareGuestShare(ctx context.Context, client *api.Client, session *api.GuestSession, options guestShareOptions) (*api.GuestShareInfo, error) {
+	if _, err := client.GuestSetDeviceControllableContext(ctx, session, true); err != nil {
+		return nil, fmt.Errorf("set guest device controllable: %w", err)
+	}
+	share, err := waitForGuestConnectID(ctx, client, session)
+	if err != nil {
+		return nil, fmt.Errorf("get guest share info: %w", err)
+	}
+	share, err = ensureGuestShareCode(ctx, client, session, share, options)
+	if err != nil {
+		return nil, fmt.Errorf("prepare guest share code: %w", err)
+	}
+	controlID := firstNonEmpty(options.ControlID, share.ConnectID)
+	request := api.NewGuestShareUploadControlModeRequest(controlID, true, options.AuthMode)
+	if _, err := client.GuestShareUploadControlModeContext(ctx, session, request); err != nil {
+		return nil, fmt.Errorf("upload guest control mode: %w", err)
+	}
+	return share, nil
+}
+
+func waitForGuestConnectID(ctx context.Context, client *api.Client, session *api.GuestSession) (*api.GuestShareInfo, error) {
 	var lastErr error
-	for range 5 {
-		share, err := client.GetGuestShareInfo(session)
+	for attempt := range 5 {
+		if attempt > 0 && !waitRecovery(ctx, time.Second) {
+			return nil, ctx.Err()
+		}
+		share, err := client.GetGuestShareInfoContext(ctx, session)
 		if err == nil && share.ConnectID != "" {
 			return share, nil
 		} else if err != nil {
@@ -385,12 +402,11 @@ func waitForGuestConnectID(client *api.Client, session *api.GuestSession) (*api.
 		} else {
 			lastErr = fmt.Errorf("connect_id is empty")
 		}
-		time.Sleep(time.Second)
 	}
 	return nil, lastErr
 }
 
-func ensureGuestShareCode(client *api.Client, session *api.GuestSession, share *api.GuestShareInfo, shareOptions guestShareOptions) (*api.GuestShareInfo, error) {
+func ensureGuestShareCode(ctx context.Context, client *api.Client, session *api.GuestSession, share *api.GuestShareInfo, shareOptions guestShareOptions) (*api.GuestShareInfo, error) {
 	controlID := share.ConnectID
 	if shareOptions.ControlID != "" {
 		controlID = shareOptions.ControlID
@@ -412,12 +428,12 @@ func ensureGuestShareCode(client *api.Client, session *api.GuestSession, share *
 		}
 	}
 	request := api.NewGuestShareUploadSignRequest(controlID, temporaryCode, customCode, shareOptions.AuthMode)
-	if _, err := client.GuestShareUploadSign(session, request); err != nil {
+	if _, err := client.GuestShareUploadSignContext(ctx, session, request); err != nil {
 		return nil, err
 	}
 	uploadedCode := temporaryCode
 
-	refreshed, err := client.GetGuestShareInfo(session)
+	refreshed, err := client.GetGuestShareInfoContext(ctx, session)
 	if err != nil {
 		return nil, fmt.Errorf("refresh after upload sign: %w", err)
 	}
@@ -439,7 +455,7 @@ func ensureGuestShareCode(client *api.Client, session *api.GuestSession, share *
 	return refreshed, nil
 }
 
-func uploadGuestShareCode(client *api.Client, session *api.GuestSession, share *api.GuestShareInfo, controlID, salt string, shareOptions guestShareOptions) (*api.GuestShareInfo, error) {
+func uploadGuestShareCode(ctx context.Context, client *api.Client, session *api.GuestSession, share *api.GuestShareInfo, controlID, salt string, shareOptions guestShareOptions) (*api.GuestShareInfo, error) {
 	temporaryCode := share.TemporaryCode
 	if temporaryCode == "" && shareOptions.AuthMode != api.ShareAuthCustom {
 		temporaryCode = share.ConnectCode
@@ -466,11 +482,11 @@ func uploadGuestShareCode(client *api.Client, session *api.GuestSession, share *
 	} else {
 		request = api.NewGuestShareUploadSignRequest(controlID, temporaryCode, customCode, shareOptions.AuthMode)
 	}
-	if _, err := client.GuestShareUploadSign(session, request); err != nil {
+	if _, err := client.GuestShareUploadSignContext(ctx, session, request); err != nil {
 		return nil, err
 	}
 	uploadedCode := temporaryCode
-	refreshed, err := client.GetGuestShareInfo(session)
+	refreshed, err := client.GetGuestShareInfoContext(ctx, session)
 	if err != nil {
 		return nil, fmt.Errorf("refresh after pushed upload sign: %w", err)
 	}

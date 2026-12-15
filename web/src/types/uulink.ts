@@ -111,6 +111,21 @@ export interface ConfigPayload {
   has_jwt: boolean;
 }
 
+export type ConfigUpdate = Partial<
+  Pick<
+    ConfigPayload,
+    | "hostname"
+    | "platform"
+    | "allow_lan"
+    | "allowed_ports"
+    | "session_mode"
+    | "sessions"
+    | "mappings"
+    | "network"
+    | "log_level"
+  >
+>;
+
 export type TunnelKind = "serve" | "connect" | "share_serve" | "share_join";
 export type TunnelStatus = "starting" | "running" | "reconnecting" | "stopped" | "error";
 

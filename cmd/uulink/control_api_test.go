@@ -199,6 +199,79 @@ func TestTunnelRequestMappingSelection(t *testing.T) {
 	}
 }
 
+func TestDashboardConfigUsesLocalLimitsAndSparseUpdates(t *testing.T) {
+	s := &dashboardServer{configPath: filepath.Join(t.TempDir(), "config.json")}
+	cfg := &auth.Config{
+		ClientID: "local", ShareID: "share", CustomCode: "Local123",
+		Network: settings.Network{SessionLimit: 2},
+	}
+	if err := auth.SaveConfigFile(s.configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/status", "/api/config"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		mux := http.NewServeMux()
+		s.registerRoutes(mux)
+		mux.ServeHTTP(rec, req)
+		var got configPayload
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &got) != nil || got.Sessions != 2 {
+			t.Fatalf("%s: status=%d sessions=%d", path, rec.Code, got.Sessions)
+		}
+	}
+	put := func(body string, want int) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.handleConfig(rec, httptest.NewRequest(http.MethodPut, "/api/config", strings.NewReader(body)))
+		if rec.Code != want {
+			t.Fatalf("PUT %s: status=%d want=%d", body, rec.Code, want)
+		}
+	}
+	put(`{"mappings":[{"local_port":65535,"remote_port":1,"session_slot":2}]}`, http.StatusOK)
+	put(`{"hostname":"updated","network":{"api_timeout_seconds":20}}`, http.StatusOK)
+	for _, invalid := range []string{
+		`{"mappings":[{"local_port":70000,"remote_port":80}]}`,
+		`{"mappings":[{"local_port":8888,"remote_port":65536}]}`,
+		`{"mappings":[{"local_port":8888,"remote_port":80.7}]}`,
+		`{"mappings":[{"local_port":1.1,"remote_port":80}]}`,
+		`{"mappings":[{"local_port":8000,"remote_port":80,"session_slot":3}]}`,
+		`{"network":{"session_limit":1}}`,
+		`{"session_mode":"auto","sessions":4}`,
+		`{"session_mode":"manual","sessions":3}`,
+		`{"sessions":3}`,
+		`{"allowed_ports":[65536]}`,
+	} {
+		put(invalid, http.StatusBadRequest)
+	}
+	saved, err := s.readConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.ShareID != cfg.ShareID || saved.CustomCode != cfg.CustomCode || saved.Sessions != 0 ||
+		saved.Network.SessionLimit != 2 || saved.Network.APITimeoutSeconds != 20 ||
+		saved.Hostname != "updated" || len(saved.Mappings) != 1 || saved.Mappings[0].SessionSlot != 2 {
+		t.Fatal("sparse updates or rejected settings overwrote the saved configuration")
+	}
+	_, err = s.startTunnel(startTunnelRequest{
+		Kind: "connect", DeviceID: "target",
+		Mappings: []auth.PortMapping{{LocalPort: 8080, RemotePort: 80, SessionSlot: 3}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "session_slot") {
+		t.Fatalf("invalid slot reached tunnel startup: %v", err)
+	}
+	// A file can already contain a count with no mode. Editing that count
+	// must apply it even when the requested number matches the stored value.
+	saved.Sessions = 1
+	if err := auth.SaveConfigFile(s.configPath, saved); err != nil {
+		t.Fatal(err)
+	}
+	put(`{"sessions":1}`, http.StatusOK)
+	saved, err = s.readConfig()
+	if err != nil || saved.SessionMode != "auto" || dashboardSessions(saved) != 1 {
+		t.Fatalf("single-field sessions edit did not take effect: %v", err)
+	}
+}
+
 func TestDashboardServerTokenAuthAndPNA(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
 	if _, err := auth.LoadOrInitConfigFile(cfgPath); err != nil {

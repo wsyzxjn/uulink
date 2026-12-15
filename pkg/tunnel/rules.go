@@ -34,8 +34,8 @@ func BuildRules(mappings []auth.PortMapping, cli CLIMapping) ([]Rule, error) {
 		if _, err := strconv.ParseUint(rule.ID, 10, 64); err != nil {
 			return fmt.Errorf("rule %s: rule-id must be numeric: %w", rule.ID, err)
 		}
-		if rule.LocalPort <= 0 || rule.TargetPort <= 0 {
-			return fmt.Errorf("rule %s: local_port and remote_port must be positive", rule.ID)
+		if rule.LocalPort < 1 || rule.LocalPort > 65535 || rule.TargetPort < 1 || rule.TargetPort > 65535 {
+			return fmt.Errorf("rule %s: local_port and remote_port must be between 1 and 65535", rule.ID)
 		}
 		if seen[rule.ID] {
 			return fmt.Errorf("duplicate rule ID %s", rule.ID)
@@ -54,6 +54,12 @@ func BuildRules(mappings []auth.PortMapping, cli CLIMapping) ([]Rule, error) {
 		}
 		if slot < 0 || slot > settings.HardSessionLimit {
 			return fmt.Errorf("session_slot must be between 0 and %d", settings.HardSessionLimit)
+		}
+		if localHost == "" {
+			localHost = "127.0.0.1"
+		}
+		if remoteHost == "" {
+			remoteHost = "127.0.0.1"
 		}
 		for _, pair := range pairs {
 			id := ruleID
@@ -76,15 +82,6 @@ func BuildRules(mappings []auth.PortMapping, cli CLIMapping) ([]Rule, error) {
 	}
 
 	for _, mapping := range mappings {
-		localHost := mapping.LocalHost
-		if localHost == "" {
-			localHost = "127.0.0.1"
-		}
-		remoteHost := mapping.RemoteHost
-		if remoteHost == "" {
-			remoteHost = "127.0.0.1"
-		}
-
 		var pairs []PortPair
 		var err error
 		switch {
@@ -108,7 +105,7 @@ func BuildRules(mappings []auth.PortMapping, cli CLIMapping) ([]Rule, error) {
 		if err != nil {
 			return nil, fmt.Errorf("mapping rule: %w", err)
 		}
-		if err := appendPairs(pairs, mapping.RuleID, localHost, remoteHost, mapping.Protocol, mapping.SessionSlot); err != nil {
+		if err := appendPairs(pairs, mapping.RuleID, mapping.LocalHost, mapping.RemoteHost, mapping.Protocol, mapping.SessionSlot); err != nil {
 			return nil, err
 		}
 	}
@@ -143,4 +140,14 @@ func BuildRules(mappings []auth.PortMapping, cli CLIMapping) ([]Rule, error) {
 		}
 	}
 	return rules, nil
+}
+
+// ValidateSessionSlots checks the resolved local limit before joining a room.
+func ValidateSessionSlots(rules []Rule, limit int) error {
+	for _, rule := range rules {
+		if rule.SessionSlot < 0 || rule.SessionSlot > limit {
+			return fmt.Errorf("rule %s: session_slot must be between 0 and network.session_limit (%d)", rule.ID, limit)
+		}
+	}
+	return nil
 }

@@ -263,16 +263,16 @@ func (m PortMapping) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON supports local_port and remote_port as either int or string range.
 func (m *PortMapping) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Protocol    string `json:"protocol"`
-		SessionSlot int    `json:"session_slot"`
-		RuleID      string `json:"rule_id"`
-		LocalHost   string `json:"local_host"`
-		LocalPort   any    `json:"local_port"`
-		LocalRange  string `json:"local_range"`
-		RemoteHost  string `json:"remote_host"`
-		RemotePort  any    `json:"remote_port"`
-		RemoteRange string `json:"remote_range"`
-		Range       string `json:"range"`
+		Protocol    string          `json:"protocol"`
+		SessionSlot int             `json:"session_slot"`
+		RuleID      string          `json:"rule_id"`
+		LocalHost   string          `json:"local_host"`
+		LocalPort   json.RawMessage `json:"local_port"`
+		LocalRange  string          `json:"local_range"`
+		RemoteHost  string          `json:"remote_host"`
+		RemotePort  json.RawMessage `json:"remote_port"`
+		RemoteRange string          `json:"remote_range"`
+		Range       string          `json:"range"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -283,23 +283,23 @@ func (m *PortMapping) UnmarshalJSON(data []byte) error {
 		LocalRange: raw.LocalRange, RemoteRange: raw.RemoteRange, Range: raw.Range,
 	}
 
-	if raw.LocalPort != nil {
-		switch v := raw.LocalPort.(type) {
-		case float64:
-			m.LocalPort = int(v)
-		case string:
-			m.LocalRange = v
-		}
+	if err := decodePort(raw.LocalPort, &m.LocalPort, &m.LocalRange); err != nil {
+		return fmt.Errorf("local_port: %w", err)
 	}
-	if raw.RemotePort != nil {
-		switch v := raw.RemotePort.(type) {
-		case float64:
-			m.RemotePort = int(v)
-		case string:
-			m.RemoteRange = v
-		}
+	if err := decodePort(raw.RemotePort, &m.RemotePort, &m.RemoteRange); err != nil {
+		return fmt.Errorf("remote_port: %w", err)
 	}
 	return nil
+}
+
+func decodePort(raw json.RawMessage, port *int, portRange *string) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	if raw[0] == '"' {
+		return json.Unmarshal(raw, portRange)
+	}
+	return json.Unmarshal(raw, port)
 }
 
 // LoadConfigFile reads a JSON config file.

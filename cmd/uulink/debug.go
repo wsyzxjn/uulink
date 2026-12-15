@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -52,7 +53,7 @@ func doGuestTest(client *api.Client, cfg *auth.Config) error {
 
 	if share.ConnectCode == "" {
 		logging.Infof("connect_code is empty; uploading generated share pass code")
-		share, err = ensureGuestShareCode(client, session, share, guestShareOptions{AuthMode: api.ShareAuthTemporary})
+		share, err = ensureGuestShareCode(context.Background(), client, session, share, guestShareOptions{AuthMode: api.ShareAuthTemporary})
 		if err != nil {
 			return fmt.Errorf("upload guest share sign: %w", err)
 		}

@@ -274,6 +274,9 @@ func NewTunnelWithSettings(rules []Rule, pool *SessionPool, network settings.Net
 	if err != nil {
 		return nil, err
 	}
+	if err := ValidateSessionSlots(rules, network.SessionLimit); err != nil {
+		return nil, err
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t := &Tunnel{
 		network:   network,
@@ -300,10 +303,6 @@ func NewTunnelWithSettings(rules []Rule, pool *SessionPool, network settings.Net
 		if rule.Protocol != "tcp" && rule.Protocol != "udp" {
 			cancel()
 			return nil, fmt.Errorf("unknown mapping protocol %q", rule.Protocol)
-		}
-		if rule.SessionSlot < 0 || rule.SessionSlot > network.SessionLimit {
-			cancel()
-			return nil, fmt.Errorf("rule %s: session_slot exceeds the configured session range", rule.ID)
 		}
 		t.rules[rule.ID] = rule
 	}

@@ -2,6 +2,7 @@ import type {
   AccountInfo,
   BackendProbeResult,
   ConfigPayload,
+  ConfigUpdate,
   DashboardStatus,
   DeviceInfo,
   LogEntry,
@@ -78,7 +79,7 @@ export function createApiClient(rawBaseUrl: string, rawToken?: string) {
     logout: () => request<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
     getDevices: () => request<{ devices: DeviceInfo[]; requires_login: boolean }>("/api/devices"),
     getConfig: () => request<ConfigPayload>("/api/config"),
-    saveConfig: (payload: ConfigPayload) =>
+    saveConfig: (payload: ConfigUpdate) =>
       request<{ ok: boolean }>("/api/config", {
         method: "PUT",
         body: JSON.stringify(payload),

@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -25,6 +28,31 @@ func TestFindCommand(t *testing.T) {
 	cmd, path, err = findCommand(commands(), []string{"serve", "-mapping", "80:80"})
 	if err != nil || cmd.name != "serve" || len(path) != 1 {
 		t.Fatalf("serve with flags: cmd=%v path=%v err=%v", cmd, path, err)
+	}
+}
+
+func TestCLILimitsFailBeforeRecovery(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	for _, test := range []struct {
+		mapping string
+		ids     string
+		codes   string
+		want    string
+	}{
+		{`[]`, "a,b,c", "1,2,3", "share count"},
+		{`[{"local_port":8080,"remote_port":80,"session_slot":3}]`, "a", "1", "session_slot"},
+		{`[{"local_port":70000,"remote_port":80}]`, "a", "1", "65535"},
+		{`[{"local_port":8080,"remote_port":80.7}]`, "a", "1", "remote_port"},
+	} {
+		config := `{"client_id":"test","jwt":"local","api_base_url":"http://127.0.0.1:1","network":{"session_limit":2},"mappings":` + test.mapping + `}`
+		if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		err := run([]string{"share", "join", "-config", path, "-id", test.ids, "-code", test.codes}, io.Discard)
+		var usage *usageError
+		if !errors.As(err, &usage) || !strings.Contains(err.Error(), test.want) {
+			t.Fatalf("want usage error containing %q, got %v", test.want, err)
+		}
 	}
 }
 

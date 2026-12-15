@@ -135,7 +135,7 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 			var identity *api.DeviceIdentity
 			guestSession, identity, guestErr = client.CreateUnboundGuestContext(ctx, "guest-controller")
 			if guestErr == nil && identity != nil {
-				if err := saveUnboundIdentity(options.configPath, identity); err != nil {
+				if err := saveUnboundIdentity(ctx, options.configPath, identity); err != nil {
 					return fmt.Errorf("save unbound device identity: %w", err)
 				}
 			}

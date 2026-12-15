@@ -139,6 +139,16 @@ func TestRulesWithMappingOverride(t *testing.T) {
 	}
 }
 
+func TestMappingWithoutCLIHostDefaults(t *testing.T) {
+	for _, spec := range []string{"8080:80", "udp/5353:53"} {
+		cfg := RemoteShareConfig{Mapping: spec}
+		rules, err := cfg.Rules("", "", "", "", "", "")
+		if err != nil || len(rules) != 1 || rules[0].LocalHost != "127.0.0.1" || rules[0].TargetHost != "127.0.0.1" {
+			t.Fatalf("mapping %q: rules=%+v err=%v", spec, rules, err)
+		}
+	}
+}
+
 func TestFetchCustomCodeAndDeviceID(t *testing.T) {
 	fakeClient := &http.Client{
 		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -411,7 +410,7 @@ func (s *dashboardServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"share_id":       cfg.ShareID,
 		"custom_code":    cfg.CustomCode,
 		"session_mode":   firstNonEmpty(cfg.SessionMode, "auto"),
-		"sessions":       cmp.Or(cfg.Sessions, defaultAutoSessions),
+		"sessions":       dashboardSessions(cfg),
 		"allow_lan":      cfg.AllowLAN,
 		"allowed_ports":  cfg.AllowedPorts,
 		"mappings_count": len(cfg.Mappings),
@@ -763,6 +762,15 @@ type configPayload struct {
 	HasJWT          bool   `json:"has_jwt"`
 }
 
+func dashboardSessions(cfg *auth.Config) int {
+	policy, err := resolveSessionPolicy("", cfg.SessionMode, cfg.Sessions, cfg.Network.SessionLimit)
+	if err != nil {
+		// Keep invalid values visible for correction in the settings editor.
+		return cfg.Sessions
+	}
+	return policy.target
+}
+
 func dashboardConfig(cfg *auth.Config) configPayload {
 	return configPayload{
 		Hostname:        cfg.Hostname,
@@ -797,7 +805,7 @@ func (s *dashboardServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 			response.Mappings = []auth.PortMapping{}
 		}
 		response.SessionMode = firstNonEmpty(response.SessionMode, "auto")
-		response.Sessions = cmp.Or(response.Sessions, defaultAutoSessions)
+		response.Sessions = dashboardSessions(cfg)
 		response.LogLevel = strings.ToLower(logging.CurrentLevel().String())
 		writeJSON(w, http.StatusOK, response)
 
@@ -814,10 +822,20 @@ func (s *dashboardServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		req := dashboardConfig(cfg)
-		if err := json.Unmarshal(body, &req); err != nil {
+		// An explicit count applies to the displayed mode, even when the
+		// file contains a bare count that the CLI ignores without a mode.
+		update := struct {
+			configPayload
+			Sessions *int `json:"sessions"`
+		}{configPayload: dashboardConfig(cfg)}
+		if err := json.Unmarshal(body, &update); err != nil {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid configuration: %v", err))
 			return
+		}
+		req := update.configPayload
+		if update.Sessions != nil {
+			req.Sessions = *update.Sessions
+			req.SessionMode = firstNonEmpty(req.SessionMode, "auto")
 		}
 		if req.CustomCode != "" {
 			if err := api.ValidateCustomShareCode(req.CustomCode); err != nil {
@@ -827,11 +845,6 @@ func (s *dashboardServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.SessionMode != "" && req.SessionMode != "auto" && req.SessionMode != "manual" {
 			writeError(w, http.StatusBadRequest, "session_mode must be 'auto' or 'manual'")
-			return
-		}
-		// Validate mappings before saving
-		if _, err := tunnel.BuildRules(req.Mappings, tunnel.CLIMapping{}); err != nil {
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid mappings: %v", err))
 			return
 		}
 		level := logging.CurrentLevel()
@@ -856,6 +869,18 @@ func (s *dashboardServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 		cfg.Network = req.Network
 
 		if err := cfg.Validate(); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if _, err := resolveSessionPolicy("", cfg.SessionMode, cfg.Sessions, cfg.Network.SessionLimit); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if _, err := buildSecurityPolicy(cfg, false, ""); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if _, err := dashboardRules(cfg.Mappings, cfg.Network.SessionLimit); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -992,6 +1017,17 @@ func (s *dashboardServer) handleTunnelByID(w http.ResponseWriter, r *http.Reques
 	}
 }
 
+func dashboardRules(mappings []auth.PortMapping, limit int) ([]tunnel.Rule, error) {
+	rules, err := tunnel.BuildRules(mappings, tunnel.CLIMapping{})
+	if err != nil {
+		return nil, fmt.Errorf("invalid mappings: %w", err)
+	}
+	if err := tunnel.ValidateSessionSlots(rules, limit); err != nil {
+		return nil, err
+	}
+	return rules, nil
+}
+
 func (s *dashboardServer) startTunnel(req startTunnelRequest) (*managedTunnel, error) {
 	cfg, err := s.readConfig()
 	if err != nil {
@@ -1004,9 +1040,9 @@ func (s *dashboardServer) startTunnel(req startTunnelRequest) (*managedTunnel, e
 	if mappings == nil && req.UseConfigMap {
 		mappings = cfg.Mappings
 	}
-	rules, err := tunnel.BuildRules(mappings, tunnel.CLIMapping{})
+	rules, err := dashboardRules(mappings, cfg.Network.SessionLimit)
 	if err != nil {
-		return nil, fmt.Errorf("invalid mappings: %w", err)
+		return nil, err
 	}
 	policy, err := buildSecurityPolicy(cfg, req.AllowLAN, req.AllowedPorts)
 	if err != nil {
@@ -1150,7 +1186,7 @@ func (s *dashboardServer) startTunnel(req startTunnelRequest) (*managedTunnel, e
 			return nil, err
 		}
 		customCode := mt.CustomCode
-		useCustom := req.Custom || customCode != ""
+		useCustom := req.Custom || customCode != "" || authMode != api.ShareAuthTemporary
 		if useCustom && authMode == api.ShareAuthTemporary {
 			authMode = api.ShareAuthCustom
 			mt.AuthMode = "custom"
@@ -1167,6 +1203,7 @@ func (s *dashboardServer) startTunnel(req startTunnelRequest) (*managedTunnel, e
 			}
 		}
 		mt.CustomCode = customCode
+		mt.request.CustomCode = customCode
 		if mt.Label == "" {
 			if useCustom {
 				mt.Label = "远程协助 · 固定验证码"

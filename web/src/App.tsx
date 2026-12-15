@@ -28,6 +28,7 @@ import type {
   AccountInfo,
   BackendNode,
   ConfigPayload,
+  ConfigUpdate,
   DashboardStatus,
   DeviceInfo,
   LogEntry,
@@ -475,8 +476,14 @@ function BackendDashboard({
     setActiveTab("logs");
   };
 
-  const handleSaveConfig = async (next: ConfigPayload) => {
+  const handleSaveConfig = async (changes: ConfigUpdate) => {
     if (demoMode) {
+      if (!config) return;
+      const next = {
+        ...config,
+        ...changes,
+        network: { ...config.network, ...changes.network },
+      };
       setConfig(next);
       setStatus((prev) =>
         prev
@@ -498,7 +505,7 @@ function BackendDashboard({
       return;
     }
     try {
-      await client.saveConfig(next);
+      await client.saveConfig(changes);
       await refreshAll(true);
       toast.success({ title: "配置已保存", description: "已原子写入本地 config.json。" });
     } catch (err) {

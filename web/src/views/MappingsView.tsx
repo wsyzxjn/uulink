@@ -16,7 +16,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { ConfigPayload, PortMapping } from "@/types/uulink";
+import type { ConfigPayload, ConfigUpdate, PortMapping } from "@/types/uulink";
 import { copyToClipboard } from "@/lib/format";
 import {
   UUButton,
@@ -29,7 +29,7 @@ import {
 
 interface MappingsViewProps {
   config: ConfigPayload | null;
-  onSaveConfig: (next: ConfigPayload) => Promise<void>;
+  onSaveConfig: (changes: ConfigUpdate) => Promise<void>;
   onDirtyChange?: (dirty: boolean) => void;
 }
 
@@ -283,12 +283,11 @@ export function MappingsView({ config, onSaveConfig, onDirtyChange }: MappingsVi
     if (!config) return;
     setSaving(true);
     try {
-      await onSaveConfig({
-        ...config,
-        mappings,
-        allow_lan: allowLan,
-        allowed_ports: allowedPorts,
-      });
+      const changes: ConfigUpdate = {};
+      if (mappings !== config.mappings) changes.mappings = mappings;
+      if (allowLan !== config.allow_lan) changes.allow_lan = allowLan;
+      if (allowedPorts !== config.allowed_ports) changes.allowed_ports = allowedPorts;
+      await onSaveConfig(changes);
       setDirty(false);
     } finally {
       setSaving(false);

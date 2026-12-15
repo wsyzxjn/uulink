@@ -182,8 +182,7 @@ func (n *expandNegotiator) requestContext(ctx context.Context, p controlSender, 
 	}
 }
 
-// expandMinter creates the extra rooms on the served side. It returns the
-// shares a controller may join, and is expected to be safe to call once.
+// expandMinter returns waiting or newly created rooms the controller may join.
 type expandMinter func(extra int) ([]expandShare, error)
 
 // Requests are replayable. The minter reconciles a bounded set of room slots,
@@ -223,13 +222,13 @@ func serveExpandRequests(p controlSender, maxExtra int, mint expandMinter) func(
 
 // Every slot keeps its own guest identity across repair attempts. Healthy rooms
 // and their TCP connections remain untouched when another slot is repaired.
-func newExpansionMinter(cfg *auth.Config, tun *tunnel.Tunnel, pool *tunnel.SessionPool, set *sessionSet, options guestShareOptions, policy tunnel.SecurityPolicy) expandMinter {
+func newExpansionMinter(cfg *auth.Config, tun *tunnel.Tunnel, pool *tunnel.SessionPool, set *sessionSet, maxExtra int, primary guestShareOptions, policy tunnel.SecurityPolicy) expandMinter {
 	type slot struct {
 		config auth.Config
 		rt     *sessionRuntime
 		share  expandShare
 	}
-	slots := make([]slot, maxExpandSessions)
+	slots := make([]slot, maxExtra)
 	for i := range slots {
 		slots[i].config = *cfg
 		slots[i].config.UnboundClientID = ""
@@ -238,9 +237,12 @@ func newExpansionMinter(cfg *auth.Config, tun *tunnel.Tunnel, pool *tunnel.Sessi
 		slots[i].config.CustomCode = ""
 		slots[i].config.ShareID = ""
 	}
-	options.ConfigPath = ""
-	options.PublishURL = ""
-	options.ControlID = ""
+	// Same-account primary rooms have no share mode. Their extra rooms
+	// still need a valid guest code for the controller to join.
+	options := guestShareOptions{AuthMode: primary.AuthMode, CustomCode: primary.CustomCode}
+	if options.AuthMode == "" {
+		options.AuthMode = api.ShareAuthTemporary
+	}
 	var mu sync.Mutex
 	return func(extra int) ([]expandShare, error) {
 		if !set.begin() {
@@ -253,22 +255,31 @@ func newExpansionMinter(cfg *auth.Config, tun *tunnel.Tunnel, pool *tunnel.Sessi
 			return nil, err
 		}
 		extra = min(extra, len(slots))
-		indices := make([]int, 0, extra)
-		for i := range slots {
-			if len(indices) == extra {
-				break
-			}
-			if slots[i].rt == nil {
-				indices = append(indices, i)
+		shares := make([]expandShare, 0, extra)
+		free := make([]int, 0, len(slots))
+		for i, slot := range slots {
+			if slot.rt == nil {
+				free = append(free, i)
 				continue
 			}
 			select {
-			case <-slots[i].rt.done:
-				indices = append(indices, i)
+			case <-slot.rt.done:
+				free = append(free, i)
+				continue
 			default:
 			}
+			select {
+			case <-slot.rt.peer.ControlReady():
+				// A connected room is already carrying this controller's traffic.
+			default:
+				shares = append(shares, slot.share)
+				if len(shares) == extra {
+					return shares, nil
+				}
+			}
 		}
-		if len(indices) < extra {
+		indices := free[:min(len(free), extra-len(shares))]
+		if len(shares) == 0 && len(indices) == 0 {
 			return nil, fmt.Errorf("no additional room slot available")
 		}
 		var wg sync.WaitGroup
@@ -294,7 +305,6 @@ func newExpansionMinter(cfg *auth.Config, tun *tunnel.Tunnel, pool *tunnel.Sessi
 		if err := set.ctx.Err(); err != nil {
 			return nil, err
 		}
-		var shares []expandShare
 		for _, i := range indices {
 			if slots[i].rt != nil {
 				select {

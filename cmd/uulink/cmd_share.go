@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"strings"
 
 	"github.com/wsyzxjn/uulink/pkg/api"
 	"github.com/wsyzxjn/uulink/pkg/logging"
@@ -82,7 +83,7 @@ func runShareServe(g *globalOptions, opts *shareServeOptions) error {
 	// A custom code comes from the flag or the config file. Any custom code
 	// switches the authorization to custom mode unless "both" was requested.
 	customCode := firstNonEmpty(opts.customCode, cfg.CustomCode)
-	useCustom := opts.custom || customCode != ""
+	useCustom := opts.custom || customCode != "" || authMode != api.ShareAuthTemporary
 	if useCustom && authMode == api.ShareAuthTemporary {
 		authMode = api.ShareAuthCustom
 	}
@@ -231,8 +232,15 @@ func runShareJoin(g *globalOptions, opts *shareJoinOptions) error {
 	if err != nil {
 		return usageErrorf("%w", err)
 	}
-	if len(shares) == 1 && opts.roomFile != "" {
-		id, code = shares[0].ID, shares[0].Code
+	if len(shares) > cfg.Network.SessionLimit {
+		return usageErrorf("share count %d exceeds network.session_limit %d", len(shares), cfg.Network.SessionLimit)
+	}
+	if opts.roomFile != "" && len(shares) > 0 {
+		ids, codes := make([]string, len(shares)), make([]string, len(shares))
+		for i, share := range shares {
+			ids[i], codes[i] = share.ID, share.Code
+		}
+		id, code = strings.Join(ids, ","), strings.Join(codes, ",")
 	}
 	if id == "" {
 		return usageErrorf("-id is required (or share_id in the config file)")

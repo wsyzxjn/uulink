@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	crand "crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -46,6 +48,9 @@ func (m *mappingFlags) bind(fs *flag.FlagSet) {
 func (m *mappingFlags) rules(cfg *auth.Config) ([]tunnel.Rule, error) {
 	rules, err := configuredRules(cfg, m.ruleID, m.mapping, m.localHost, m.localPort, m.remoteHost, m.remotePort)
 	if err != nil {
+		return nil, usageErrorf("configure mappings: %w", err)
+	}
+	if err := tunnel.ValidateSessionSlots(rules, cfg.Network.SessionLimit); err != nil {
 		return nil, usageErrorf("configure mappings: %w", err)
 	}
 	return rules, nil
@@ -136,6 +141,10 @@ func loadConfig(g *globalOptions, init bool) (*auth.Config, error) {
 		cfg, err = auth.LoadConfigFile(g.configPath)
 	}
 	if err != nil {
+		var invalidType *json.UnmarshalTypeError
+		if errors.As(err, &invalidType) {
+			return nil, usageErrorf("load config: %w", err)
+		}
 		return nil, fmt.Errorf("load config: %w", err)
 	}
 	return cfg, nil
@@ -143,12 +152,15 @@ func loadConfig(g *globalOptions, init bool) (*auth.Config, error) {
 
 var configFileMu sync.Mutex
 
-func updateTunnelConfig(path string, update func(*auth.Config)) error {
+func updateTunnelConfig(ctx context.Context, path string, update func(*auth.Config)) error {
 	if path == "" {
 		return nil
 	}
 	configFileMu.Lock()
 	defer configFileMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	saved, err := auth.LoadConfigFile(path)
 	if err != nil {
 		return err
@@ -157,8 +169,8 @@ func updateTunnelConfig(path string, update func(*auth.Config)) error {
 	return auth.SaveConfigFile(path, saved)
 }
 
-func saveUnboundIdentity(path string, identity *api.DeviceIdentity) error {
-	return updateTunnelConfig(path, func(saved *auth.Config) {
+func saveUnboundIdentity(ctx context.Context, path string, identity *api.DeviceIdentity) error {
+	return updateTunnelConfig(ctx, path, func(saved *auth.Config) {
 		saved.UnboundClientID = identity.ClientID
 		saved.UnboundDeviceID = identity.DeviceID
 		saved.UnboundPlatform = identity.Platform

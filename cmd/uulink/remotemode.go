@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -42,6 +44,10 @@ func runRemoteConfigController(ctx context.Context, client *api.Client, cfg *aut
 	logging.Infof("fetching remote share configuration from %s", options.url)
 	remoteCfg, err := remoteconfig.FetchContext(ctx, options.url, remoteConfigFetchTimeout)
 	if err != nil {
+		var invalidType *json.UnmarshalTypeError
+		if errors.As(err, &invalidType) {
+			return permanent(fmt.Errorf("remote configuration: %w", err))
+		}
 		return fmt.Errorf("fetch remote configuration: %w", err)
 	}
 	logging.Infof("remote configuration loaded: share_id=%s", remoteCfg.EffectiveShareID())
@@ -63,8 +69,8 @@ func runRemoteConfigController(ctx context.Context, client *api.Client, cfg *aut
 		// The document or the local flags are wrong; a retry fetches the same thing.
 		return permanent(fmt.Errorf("configure mappings from remote configuration: %w", err))
 	}
-	if rules == nil {
-		rules = []tunnel.Rule{}
+	if err := tunnel.ValidateSessionSlots(rules, cfg.Network.SessionLimit); err != nil {
+		return permanent(fmt.Errorf("remote configuration: %w", err))
 	}
 	if ctx.Err() != nil {
 		return nil
