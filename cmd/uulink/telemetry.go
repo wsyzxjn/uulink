@@ -12,9 +12,11 @@ import (
 type telemetryContextKey struct{}
 
 type sessionTelemetry struct {
-	ID            string `json:"id"`
-	Slot          int    `json:"slot"`
-	ActiveStreams int64  `json:"active_streams"`
+	ID            string  `json:"id"`
+	Slot          int     `json:"slot"`
+	ActiveStreams int64   `json:"active_streams"`
+	QueueMs       float64 `json:"queue_delay_ms,omitempty"`
+	Busy          bool    `json:"busy,omitempty"`
 	peer.ConnectionStats
 }
 
@@ -24,9 +26,13 @@ type tunnelTelemetrySnapshot struct {
 	SCTP           *peer.SCTPStats    `json:"sctp,omitempty"`
 	SessionStats   []sessionTelemetry `json:"session_stats,omitempty"`
 	ActiveSessions int                `json:"active_sessions"`
+	SendLimit      uint64             `json:"bulk_send_limit_bytes_per_second,omitempty"`
 	ActiveStreams  int                `json:"active_streams"`
 	TotalStreams   uint64             `json:"total_streams"`
 	UDPDropped     uint64             `json:"udp_ingress_dropped"`
+	UDPMoves       uint64             `json:"udp_migrations"`
+	BondPaths      int                `json:"bond_paths"`
+	BondedStreams  int64              `json:"bonded_streams"`
 	BytesSent      uint64             `json:"bytes_sent"`
 	BytesReceived  uint64             `json:"bytes_received"`
 	TxBps          uint64             `json:"tx_bps"`
@@ -101,8 +107,9 @@ func (s *tunnelTelemetrySink) snapshot() tunnelTelemetrySnapshot {
 	var primary peer.ConnectionStats
 	var primaryInPool bool
 	if pool != nil {
+		out.SendLimit = pool.SendLimit()
 		for _, info := range pool.Sessions() {
-			item := sessionTelemetry{ID: info.ID, Slot: info.Slot, ActiveStreams: info.ActiveStreams}
+			item := sessionTelemetry{ID: info.ID, Slot: info.Slot, ActiveStreams: info.ActiveStreams, QueueMs: info.QueueDelay.Seconds() * 1000, Busy: info.Busy}
 			if provider, ok := info.Peer.(interface{ ConnectionStats() peer.ConnectionStats }); ok {
 				item.ConnectionStats = provider.ConnectionStats()
 			}
@@ -115,7 +122,7 @@ func (s *tunnelTelemetrySink) snapshot() tunnelTelemetrySnapshot {
 		if mode := pool.CurrentMode(); mode != "" && mode != "unavailable" {
 			out.PathMode = mode
 		}
-		if p == nil && len(out.SessionStats) > 0 {
+		if !primaryInPool && len(out.SessionStats) > 0 {
 			mode := out.SessionStats[0].Mode
 			for _, item := range out.SessionStats[1:] {
 				if item.Mode != mode {
@@ -127,10 +134,12 @@ func (s *tunnelTelemetrySink) snapshot() tunnelTelemetrySnapshot {
 		}
 	}
 	if p != nil {
-		if !primaryInPool {
+		if !primaryInPool && len(out.SessionStats) > 0 {
+			primary = out.SessionStats[0].ConnectionStats
+		} else if pool == nil {
 			primary = p.ConnectionStats()
 		}
-		if primary.Mode != "" && primary.Mode != "unavailable" {
+		if primaryInPool && primary.Mode != "" && primary.Mode != "unavailable" {
 			out.PathMode = primary.Mode
 		}
 		out.RTTMs = primary.RTTMs
@@ -145,6 +154,8 @@ func (s *tunnelTelemetrySink) snapshot() tunnelTelemetrySnapshot {
 		out.ActiveStreams = ts.ActiveStreams
 		out.TotalStreams = ts.TotalStreams
 		out.UDPDropped = ts.UDPDropped
+		out.UDPMoves = ts.UDPMoves
+		out.BondedStreams, out.BondPaths = ts.BondedStreams, ts.BondPaths
 		out.BytesSent = ts.BytesSent
 		out.BytesReceived = ts.BytesReceived
 	}

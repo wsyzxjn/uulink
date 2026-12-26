@@ -246,7 +246,7 @@ func runWithControlAPI(
 	meta managedTunnel,
 	run func(ctx context.Context, onEvent func(string, error), onShareReady func(string, string)) error,
 ) error {
-	if err := peer.ValidateTCPProtocol(cfg.Network.EnableQUIC, meta.Official); err != nil {
+	if err := peer.ValidateTCPProtocol(cfg.Network, meta.Official); err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -391,6 +391,7 @@ func (s *dashboardServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"api_version":    1,
+		"quic_available": peer.QUICAvailable(),
 		"version":        Version,
 		"commit":         GitCommit,
 		"build_date":     BuildDate,
@@ -1033,7 +1034,7 @@ func (s *dashboardServer) startTunnel(req startTunnelRequest) (*managedTunnel, e
 	if err != nil {
 		return nil, err
 	}
-	if err := peer.ValidateTCPProtocol(cfg.Network.EnableQUIC, req.Official); err != nil {
+	if err := peer.ValidateTCPProtocol(cfg.Network, req.Official); err != nil {
 		return nil, err
 	}
 	mappings := req.Mappings
@@ -1123,11 +1124,11 @@ func (s *dashboardServer) startTunnel(req startTunnelRequest) (*managedTunnel, e
 				mt.Label = fmt.Sprintf("远程配置 · %s", mt.ConfigURL)
 			}
 			remoteOpts := remoteConfigOptions{
-				url:            mt.ConfigURL,
-				lanDiscovery:   req.LanDiscovery,
-				lanMotd:        req.LanMotd,
-				p2pTimeout:     p2pTimeout,
-				targetSessions: sessPol.target,
+				url:          mt.ConfigURL,
+				lanDiscovery: req.LanDiscovery,
+				lanMotd:      req.LanMotd,
+				p2pTimeout:   p2pTimeout,
+				sessions:     sessPol,
 			}
 			run = func(ctx context.Context) error {
 				return runWithRelayFallbackContext(ctx, transportMode, p2pTimeout, updateState, func(runCtx context.Context, mode peer.TransportMode, ready func()) error {
@@ -1140,13 +1141,13 @@ func (s *dashboardServer) startTunnel(req startTunnelRequest) (*managedTunnel, e
 		}
 
 		controller := controllerOptions{
-			transportMode:  transportMode,
-			targetSessions: sessPol.target,
-			rules:          rules,
-			lanDiscovery:   req.LanDiscovery,
-			lanMotd:        req.LanMotd,
-			configPath:     s.configPath,
-			p2pTimeout:     p2pTimeout,
+			transportMode: transportMode,
+			sessions:      sessPol,
+			rules:         rules,
+			lanDiscovery:  req.LanDiscovery,
+			lanMotd:       req.LanMotd,
+			configPath:    s.configPath,
+			p2pTimeout:    p2pTimeout,
 		}
 		if req.Kind == "share_join" {
 			if cfg.JWT == "" {

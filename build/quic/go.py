@@ -21,7 +21,6 @@ def main():
     root = here.parents[1]
     pion_module = "github.com/pion/webrtc/v4"
     sctp_module = "github.com/pion/sctp"
-    quic_module = "github.com/quic-go/quic-go"
     environment = dict(os.environ, GOWORK="off")
     with tempfile.TemporaryDirectory(prefix="uulink-quic-build-") as directory:
         temp = Path(directory)
@@ -41,10 +40,22 @@ def main():
         shutil.copytree(sctp_dep["Dir"], sctp_dir)
         sctp_dir.chmod(0o700)
         shutil.copyfile(here / "sctp_bbr.go.in", sctp_dir / "uulink_bbr.go")
+        if sys.argv[1] == "test":
+            shutil.copyfile(here / "sctp_bbr_test.go.in", sctp_dir / "uulink_bbr_test.go")
         assoc_path = sctp_dir / "association.go"
         assoc_path.chmod(0o600)
         assoc = assoc_path.read_text(encoding="utf-8")
         sctp_patches = [
+            # RFC 9260 section 7.2.4 counts only newly acknowledged TSNs.
+            # Keep the HTNA update inside the existing !chunkPayload.acked block.
+            (
+                "\t\t\t}\n\n\t\t\tif sna32LT(htna, tsn) {\n\t\t\t\thtna = tsn\n\t\t\t}\n",
+                "\t\t\t\tif sna32LT(htna, tsn) {\n\t\t\t\t\thtna = tsn\n\t\t\t\t}\n\t\t\t}\n",
+                1,
+            ),
+            # An armed T3 is normal while DATA is in flight. Suppress the
+            # RACK reordering window only during actual loss recovery.
+            ("a.t3RTX.isRunning()", "a.t3RTX.inBackoff()", 1),
             (
                 "\tcwndCAStep                uint32 // Step of congestion window increase at Congestion Avoidance\n",
                 "\tcwndCAStep                uint32 // Step of congestion window increase at Congestion Avoidance\n\tbbr                       sctpBBR\n",
@@ -123,51 +134,6 @@ def main():
             assoc = assoc.replace(old, new)
         assoc_path.write_text(assoc, encoding="utf-8")
 
-        # Patch quic-go to use BBRv1 instead of its hardcoded Reno congestion control.
-        quic_dep = download_module(quic_module, root, environment)
-        quic_dir = temp / "quic-go"
-        shutil.copytree(quic_dep["Dir"], quic_dir)
-        for p in [quic_dir, quic_dir / "internal" / "congestion", quic_dir / "internal" / "ackhandler"]:
-            p.chmod(0o700)
-        shutil.copyfile(here / "quic_bbr.go.in", quic_dir / "internal" / "congestion" / "uulink_bbr.go")
-        sph_path = quic_dir / "internal" / "ackhandler" / "sent_packet_handler.go"
-        sph_path.chmod(0o600)
-        sph = sph_path.read_text(encoding="utf-8")
-        patches = [
-            ("congestion.NewCubicSender(", "congestion.NewBBRSender(", 2),
-            (
-                "\tbytesInFlight protocol.ByteCount\n",
-                "\tbytesInFlight   protocol.ByteCount\n\tpacketThreshold protocol.PacketNumber\n",
-                1,
-            ),
-            (
-                "\t\tcongestion:                     congestion,\n",
-                "\t\tcongestion:                     congestion,\n\t\tpacketThreshold:                packetThreshold,\n",
-                1,
-            ),
-            (
-                "\t\t} else if pnSpace.history.Difference(pnSpace.largestAcked, pn) >= packetThreshold {\n",
-                "\t\t} else if pnSpace.history.Difference(pnSpace.largestAcked, pn) >= h.packetThreshold {\n",
-                1,
-            ),
-            (
-                "\tfor _, pn := range spuriousLosses {\n\t\th.lostPackets.Delete(pn)\n\t}\n",
-                "\tfor _, pn := range spuriousLosses {\n\t\th.lostPackets.Delete(pn)\n\t}\n\tif maxPacketReordering >= h.packetThreshold {\n\t\th.packetThreshold = min(maxPacketReordering+2, 128)\n\t}\n",
-                1,
-            ),
-            (
-                "\t\th.qlogger,\n\t)\n\th.setLossDetectionTimer(now)\n}\n",
-                "\t\th.qlogger,\n\t)\n\th.packetThreshold = packetThreshold\n\th.setLossDetectionTimer(now)\n}\n",
-                1,
-            ),
-        ]
-        for old, new, expected in patches:
-            count = sph.count(old)
-            if count != expected:
-                sys.exit(f"expected {expected} occurrence(s) of {old!r} in sent_packet_handler.go, found {count}")
-            sph = sph.replace(old, new)
-        sph_path.write_text(sph, encoding="utf-8")
-
         modfile = temp / "go.mod"
         shutil.copyfile(root / "go.mod", modfile)
         shutil.copyfile(root / "go.sum", temp / "go.sum")
@@ -176,7 +142,6 @@ def main():
                 "go", "mod", "edit", f"-modfile={modfile}",
                 f"-replace={pion_module}={pion}",
                 f"-replace={sctp_module}={sctp_dir}",
-                f"-replace={quic_module}={quic_dir}",
             ],
             cwd=root, env=environment, check=True,
         )

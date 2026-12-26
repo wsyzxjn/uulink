@@ -408,7 +408,7 @@ Field details:
 - `remote_host`: Destination host on the remote end. Typically `127.0.0.1`.
 - `remote_port`: Destination port or port range on the remote end (e.g. `8080` or `"8000-8005"`).
 - `range`: Optional compact port range mapping specifier (e.g. `"7000-7002:6000-6002"`).
-- `session_slot`: Optional 1-based pool slot that pins a mapping to a specific session (for setups such as single-stream bonding).
+- `session_slot`: Optional 1-based pool slot for an explicit path. Pinning opts out of automatic TCP bonding, open retries on other paths and UDP migration.
 - `rule_id`: Optional numeric rule ID (used, for example, with `-official` when connecting to a registered official mapping).
 - `api`: Optional HTTP control API settings (`enabled`, `listen` defaulting to `127.0.0.1:19800`, and `token`). Disabled by default; see [Control API](docs/configuration.md#control-api).
 - `allow_lan`: Allow incoming port mappings to target non-loopback LAN/WAN addresses. Defaults to `false` (loopback only). Loopback services are treated as trusted; if a proxy port is exposed, it can still reach other networks, so restrict `allowed_ports` to the service ports you intend to expose.
@@ -502,12 +502,14 @@ Command-specific flags:
 | `share join` | `-control-id <id>` | Controller control ID for `-confirm` | generated |
 | `share info` | `-id <id>` | Connect ID to query | - |
 
-Release binaries, Docker images, and `python3 build/quic/go.py` builds default to QUIC+BBR (TCP streams and RFC 9221 `DATAGRAM` UDP) when both peers support it, automatically falling back to SCTP for legacy peers or `-official` sessions. Plain `go build` binaries default to SCTP.
+Release binaries, Docker images, and `python3 build/quic/go.py` builds default to QUIC with experimental BBRv3 (TCP streams and RFC 9221 `DATAGRAM` UDP) when both peers support it, automatically falling back to SCTP for legacy peers or `-official` sessions. Plain `go build` binaries default to SCTP.
 See [QUIC and BBR transport builds](docs/configuration.md#quic-and-bbr-transport-builds) and [developer notes](docs/configuration.md#developer-notes-protocol-constants-and-experiments).
 
 `-transport relay` is a controller-only hard requirement: the controller accepts only TURN relay candidates and fails if no TURN server or relay connection is available. The serving commands have no `-transport` flag; a server-side relay requirement is represented by the signaling response, not by a local server flag.
 
-For automatic relay pooling, use `share serve -custom` on the server and join its single share with a logged-in controller. Auto mode uses a default cap of `4` sessions. Set `-sessions 8` on both ends for a larger cap. The default limit is 16 and `network.session_limit` can raise it to 64 on both ends. Additional rooms join the primary share as they become ready. Each native port-forward connection uses one session. For single-connection bonding or a WireGuard TUN over UDP, see [transport mappings](docs/configuration.md#transport-mappings).
+For automatic relay pooling, use `share serve -custom` on the server and join its single share with a logged-in controller. Direct connections stay on one session. A relayed tunnel normally keeps a warm second path, grows with traffic up to the default cap of four and releases empty expansion slots after a minute of inactivity. To raise the cap, set `"session_mode":"auto","sessions":8` on both ends. A numeric `-sessions` requests a fixed target. The default limit is 16 and `network.session_limit` can raise it to 64 on both ends.
+
+For [single-stream TCP bonding](docs/configuration.md#native-tcp-bonding), set `"network":{"bond_tcp":true}` on both QUIC builds and reconnect. The setting defaults to off. Use it for continuity across individual path failures and test throughput on your own links. The dashboard shows the negotiated path count and per-path bytes.
 
 `share serve -sessions N` also supports preparing rooms up front and printing comma-separated share IDs and codes. Pass all pairs to `share join` on the controller. These temporary room identities change after a restart.
 
@@ -515,7 +517,7 @@ Every long-running command (`serve`, `share serve`, `connect`, `share join`, inc
 
 After a P2P attempt times out, reconnects require a TURN relay. This is not permanent: once a relayed session has stayed up for a minute and is then lost, the next reconnect tries a direct P2P connection again, because the network conditions that forced the relay may have changed.
 
-Pooled relay sessions are monitored independently: a failed session is removed, its affected TCP streams are closed, and the pool requests a replacement while healthy sessions continue serving new streams. An interrupted TCP stream cannot be moved transparently to another transport, so the application must retry that transfer.
+If a session fails, including the first room, surviving sessions keep the listeners and can negotiate replacements. Ordinary TCP streams on the failed path need an application retry. Bonded streams can continue on surviving links. Unpinned UDP associations can move to another session while retaining the remote source port when both peers support [UDP migration](docs/configuration.md#relay-pool-behavior). Individual datagrams can still be lost.
 
 When joining multiple explicit shares, the first ready share starts forwarding. Each slot retries transient join failures with its own backoff. A permanently rejected share stops retrying and the other shares keep serving. If all shares are permanently rejected, the controller reports the error.
 
@@ -555,8 +557,8 @@ as relay-only (`server_requires_relay=true`), which is common for share and gues
 rooms. In that case every stream goes through a TURN relay even when both peers
 are directly reachable, and latency is dominated by the relay path.
 
-The default data plane uses a `tcp` DataChannel per forwarded TCP connection
-and a separate `control` channel for pool expansion. For same-account TCP port
+Each ordinary TCP connection uses a QUIC stream or an SCTP `tcp` DataChannel,
+with a separate `control` channel for pool expansion. For same-account TCP port
 mapping with a UU Remote peer, `connect -official` and `serve -official`
 select the FILE channel protocol. See [official port mapping](docs/configuration.md#official-port-mapping).
 

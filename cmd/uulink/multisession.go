@@ -210,20 +210,26 @@ func (s *sessionRuntime) activate(fn func()) {
 // sessionSet owns pooled sessions and reports failures that require shutting
 // down the whole pool. Individual transport failures are repaired per slot.
 type sessionSet struct {
-	mu       sync.Mutex
-	sessions []*sessionRuntime
-	failed   chan error
-	onReady  func()
-	once     sync.Once
-	closed   bool
-	ctx      context.Context
-	cancel   context.CancelFunc
-	jobs     sync.WaitGroup
+	mu          sync.Mutex
+	sessions    []*sessionRuntime
+	failed      chan error
+	onReady     func()
+	bindControl func(*peer.Peer)
+	bond        *peer.Bond
+	once        sync.Once
+	closed      bool
+	ctx         context.Context
+	cancel      context.CancelFunc
+	jobs        sync.WaitGroup
 }
 
-func newSessionSet(parent context.Context) *sessionSet {
+func newSessionSet(parent context.Context, bond bool) *sessionSet {
 	ctx, cancel := context.WithCancel(parent)
-	return &sessionSet{failed: make(chan error, 1), ctx: ctx, cancel: cancel}
+	set := &sessionSet{failed: make(chan error, 1), ctx: ctx, cancel: cancel}
+	if bond {
+		set.bond = peer.NewBond(ctx)
+	}
+	return set
 }
 
 func (s *sessionSet) begin() bool {
@@ -383,10 +389,13 @@ func doMultiSessionController(ctx context.Context, client *api.Client, cfg *auth
 		return err
 	}
 	tun.SetSecurityPolicy(secPolicy)
-	defer attachTelemetry(ctx, nil, pool, tun)()
 	defer tun.Stop()
 
-	set := newSessionSet(ctx)
+	set := newSessionSet(ctx, cfg.Network.BondTCP)
+	if set.bond != nil {
+		tun.UseBond(set.bond)
+	}
+	defer attachTelemetry(ctx, nil, pool, tun)()
 	set.onReady = options.onReady
 	defer set.closeAll()
 
@@ -475,6 +484,7 @@ func startPooledController(ctx context.Context, client *api.Client, cfg *auth.Co
 	rt.cleanup = func() { pool.RemoveSession(sessionID) }
 
 	p, err := peer.NewController(&peer.Config{
+		Bond:          set.bond,
 		VersionName:   cfg.Identity().VersionName,
 		Platform:      cfg.Identity().Platform,
 		Network:       cfg.Network,
@@ -487,6 +497,9 @@ func startPooledController(ctx context.Context, client *api.Client, cfg *auth.Co
 		return nil, fmt.Errorf("control handshake: %w", err)
 	}
 	rt.peer = p
+	if set.bindControl != nil {
+		set.bindControl(p)
+	}
 	if err := p.Connect(nil); err != nil {
 		rt.close()
 		return nil, fmt.Errorf("peer connect: %w", err)
@@ -580,10 +593,13 @@ func doMultiSessionUnboundGuestServe(ctx context.Context, cfg *auth.Config, rule
 		return err
 	}
 	tun.SetSecurityPolicy(policy)
-	defer attachTelemetry(ctx, nil, pool, tun)()
 	defer tun.Stop()
 
-	set := newSessionSet(ctx)
+	set := newSessionSet(ctx, cfg.Network.BondTCP)
+	if set.bond != nil {
+		tun.UseBond(set.bond)
+	}
+	defer attachTelemetry(ctx, nil, pool, tun)()
 	set.onReady = onReady
 	defer set.closeAll()
 	shares := make([]*api.GuestShareInfo, targetSessions)
@@ -715,6 +731,7 @@ func startPooledGuestServer(ctx context.Context, client *api.Client, cfg *auth.C
 	})
 
 	p, err := peer.NewControlled(&peer.Config{
+		Bond:    set.bond,
 		Network: cfg.Network,
 		Signal:  sig,
 	})
@@ -723,6 +740,9 @@ func startPooledGuestServer(ctx context.Context, client *api.Client, cfg *auth.C
 		return nil, nil, fmt.Errorf("create controlled peer: %w", err)
 	}
 	rt.peer = p
+	if set.bindControl != nil {
+		set.bindControl(p)
+	}
 	p.OnControlOpen(func() {
 		rt.activate(func() { tun.AddSession(sessionID, p) })
 		logging.Infof("[pool] controlled %s ready (sessions in pool: %d)", sessionID, pool.SessionCount())

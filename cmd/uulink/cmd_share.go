@@ -292,7 +292,7 @@ func runShareJoin(g *globalOptions, opts *shareJoinOptions) error {
 		shareCode:         code,
 		capability:        opts.ctrl.capability,
 		mixKCP:            experimentMixKCP,
-		targetSessions:    sessions.target,
+		sessions:          sessions,
 		rules:             rules,
 		lanDiscovery:      opts.ctrl.lanDiscovery,
 		lanMotd:           opts.ctrl.lanMotd,

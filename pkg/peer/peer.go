@@ -128,6 +128,7 @@ func (a *ControlAckData) WebRTCICEServers() []webrtc.ICEServer {
 
 // Config for creating a controller Peer.
 type Config struct {
+	Bond          *Bond
 	Official      *OfficialChannels
 	Platform      int
 	Capability    []byte
@@ -163,6 +164,9 @@ type Peer struct {
 	pc                     *webrtc.PeerConnection
 	quicCert               *tls.Certificate
 	quic                   quicTCP
+	bond                   *Bond
+	bondLink               *bondLink
+	roaming                bool
 	control                datachannel.ReadWriteCloserDeadliner
 	controlReady           chan struct{}
 	transportStarted       time.Time
@@ -192,6 +196,7 @@ type Peer struct {
 	statsDone         chan struct{}
 	statsRunning      bool
 	pathProbe         PathProbeStats
+	probeMisses       uint16
 	restartRequested  chan struct{}
 	restartOnce       sync.Once
 }
@@ -233,7 +238,12 @@ func newConfiguredPeer(cfg *Config) (*Peer, error) {
 	p := newPeer(cfg.Signal, network)
 	p.official = cfg.Official
 	if useQUIC(network, p.official != nil) {
-		p.quicCert, err = quicCertificate()
+		p.bond = cfg.Bond
+		if p.bond != nil {
+			p.quicCert, err = p.bond.certificate()
+		} else {
+			p.quicCert, err = quicCertificate()
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -459,8 +469,11 @@ func (b *bufferedNet) DialUDP(network string, laddr, raddr *net.UDPAddr) (transp
 	return conn, err
 }
 
-func newWebRTCAPI(network settings.Network) *webrtc.API {
+func webRTCSettings(network settings.Network) webrtc.SettingEngine {
 	s := webrtc.SettingEngine{LoggerFactory: newPionLoggerFactory()}
+	// Keep duplicate detection across a longer run of out-of-order DATA.
+	// On a fast path a short delay can put hundreds of records ahead.
+	s.SetDTLSReplayProtectionWindow(1024)
 	s.DetachDataChannels()
 	s.EnableDataChannelBlockWrite(true)
 	s.EnableSCTPZeroChecksum(true)
@@ -469,6 +482,11 @@ func newWebRTCAPI(network settings.Network) *webrtc.API {
 	s.SetSCTPMinCwnd(uint32(network.SCTPMinCwndBytes))
 	s.SetSCTPCwndCAStep(uint32(network.SCTPCwndCAStepBytes))
 	s.SetSCTPRTOMax(time.Duration(network.SCTPRTOMaxMS) * time.Millisecond)
+	return s
+}
+
+func newWebRTCAPI(network settings.Network) *webrtc.API {
+	s := webRTCSettings(network)
 	if stdNet, err := stdnet.NewNet(); err == nil {
 		s.SetNet(&bufferedNet{Net: stdNet, bufferBytes: network.UDPBufferBytes})
 	}
@@ -907,18 +925,20 @@ func (p *Peer) SelectedPairMode() string {
 
 // ConnectionStats summarizes the active ICE candidate pair and transport telemetry.
 type ConnectionStats struct {
-	State         string          `json:"state,omitempty"`
-	Mode          string          `json:"mode,omitempty"`
-	TCPProtocol   string          `json:"tcp_protocol,omitempty"`
-	QUIC          *QUICStats      `json:"quic,omitempty"`
-	RTTMs         float64         `json:"rtt_ms,omitempty"`
-	BytesSent     uint64          `json:"bytes_sent,omitempty"`
-	BytesReceived uint64          `json:"bytes_received,omitempty"`
-	LocalAddr     string          `json:"local_addr,omitempty"`
-	RemoteAddr    string          `json:"remote_addr,omitempty"`
-	SCTP          *SCTPStats      `json:"sctp,omitempty"`
-	ICE           *ICEDiagnostics `json:"ice,omitempty"`
-	Probe         *PathProbeStats `json:"probe,omitempty"`
+	BondBytesSent     uint64          `json:"bond_bytes_sent,omitempty"`
+	BondBytesReceived uint64          `json:"bond_bytes_received,omitempty"`
+	State             string          `json:"state,omitempty"`
+	Mode              string          `json:"mode,omitempty"`
+	TCPProtocol       string          `json:"tcp_protocol,omitempty"`
+	QUIC              *QUICStats      `json:"quic,omitempty"`
+	RTTMs             float64         `json:"rtt_ms,omitempty"`
+	BytesSent         uint64          `json:"bytes_sent,omitempty"`
+	BytesReceived     uint64          `json:"bytes_received,omitempty"`
+	LocalAddr         string          `json:"local_addr,omitempty"`
+	RemoteAddr        string          `json:"remote_addr,omitempty"`
+	SCTP              *SCTPStats      `json:"sctp,omitempty"`
+	ICE               *ICEDiagnostics `json:"ice,omitempty"`
+	Probe             *PathProbeStats `json:"probe,omitempty"`
 }
 
 type ICEDiagnostics struct {
@@ -945,8 +965,12 @@ func (p *Peer) ConnectionStats() ConnectionStats {
 	p.mu.Unlock()
 	stats := p.statsForPair(pc, pair)
 	p.mu.Lock()
-	probe := p.pathProbe
+	probe, link := p.pathProbe, p.bondLink
 	p.mu.Unlock()
+	if link != nil {
+		stats.BondBytesSent = link.tx.Load()
+		stats.BondBytesReceived = link.rx.Load()
+	}
 	if probe.Samples > 0 {
 		stats.Probe = &probe
 	}
@@ -1032,7 +1056,7 @@ func evaluateQUICQuality(qs QUICStats, probe PathProbeStats) (delay time.Duratio
 	if minRTT > 0 && srtt >= time.Duration(float64(minRTT)*quicBloatMinRatio) && srtt-minRTT >= quicBloatMinExcess {
 		stalled = true
 	}
-	if probe.Samples >= probeDegradedMinCount && float64(probe.Timeouts)/float64(probe.Samples) >= probeDegradedTimeout {
+	if probe.degraded() {
 		stalled = true
 	}
 	return delay, stalled
@@ -1040,7 +1064,7 @@ func evaluateQUICQuality(qs QUICStats, probe PathProbeStats) (delay time.Duratio
 
 func (p *Peer) PathQuality() (delay time.Duration, stalled bool) {
 	p.mu.Lock()
-	pc, transportQUIC, probe := p.pc, p.quic, p.pathProbe
+	pc, transportQUIC, probe := p.pc, p.quic, p.recentProbe()
 	p.mu.Unlock()
 	if transportQUIC != nil {
 		return evaluateQUICQuality(transportQUIC.stats(), probe)
@@ -1055,7 +1079,36 @@ func (p *Peer) PathQuality() (delay time.Duration, stalled bool) {
 	}
 	buffered := transport.BufferedAmount()
 	turns := 1 + float64(buffered)/float64(stats.CongestionWindow)
-	return time.Duration(stats.SmoothedRoundTripTime * turns * float64(time.Second)), buffered > 0 && stats.ReceiverWindow == 0
+	return time.Duration(stats.SmoothedRoundTripTime * turns * float64(time.Second)), (buffered > 0 && stats.ReceiverWindow == 0) || probe.degraded()
+}
+
+// PathUsage keeps bonded bytes separate. The RTT on this session belongs
+// to the ordinary transport, not the QUIC connection spanning the pool.
+func (p *Peer) PathUsage() (sent, received, bondSent, bondReceived uint64, queue time.Duration) {
+	p.mu.Lock()
+	pc, q, link := p.pc, p.quic, p.bondLink
+	p.mu.Unlock()
+	if q != nil {
+		st := q.stats()
+		if st.MinRTTMs > 0 {
+			queue = time.Duration(max(0, st.SmoothedRTTMs-st.MinRTTMs) * float64(time.Millisecond))
+		}
+		if link != nil {
+			bondSent, bondReceived = link.tx.Load(), link.rx.Load()
+		}
+		return st.BytesSent - min(st.BytesLost, st.BytesSent), st.BytesReceived, bondSent, bondReceived, queue
+	}
+	if pc == nil || pc.SCTP() == nil {
+		return 0, 0, 0, 0, 0
+	}
+	tr := pc.SCTP()
+	st := tr.Stats()
+	// A window of buffered data can simply be in flight.
+	if st.CongestionWindow > 0 {
+		excess := max(0, float64(tr.BufferedAmount())/float64(st.CongestionWindow)-1)
+		queue = time.Duration(st.SmoothedRoundTripTime * excess * float64(time.Second))
+	}
+	return st.BytesSent, st.BytesReceived, 0, 0, queue
 }
 
 func connectionStats(pc *webrtc.PeerConnection, pair *webrtc.ICECandidatePair) ConnectionStats {

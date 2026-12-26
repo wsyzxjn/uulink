@@ -243,12 +243,17 @@ type Stats struct {
 	BytesSent     uint64 `json:"bytes_sent"`
 	BytesReceived uint64 `json:"bytes_received"`
 	UDPDropped    uint64 `json:"udp_ingress_dropped"`
+	UDPMoves      uint64 `json:"udp_migrations"`
+	BondPaths     int    `json:"bond_paths"`
+	BondedStreams int64  `json:"bonded_streams"`
 }
 
 // Tunnel owns the listeners and the TCP connections carried by its peers.
 type Tunnel struct {
 	network        settings.Network
 	pool           *SessionPool
+	bond           TCPBond
+	bonded         atomic.Int64
 	official       *officialMapping
 	rules          map[string]Rule
 	listeners      map[string]mappingListener
@@ -261,6 +266,8 @@ type Tunnel struct {
 	bytesSent      atomic.Uint64
 	bytesReceived  atomic.Uint64
 	udpDropped     atomic.Uint64
+	udpMoves       atomic.Uint64
+	udpTargets     map[string]*udpFlow
 }
 
 type mappingListener interface {
@@ -305,6 +312,9 @@ func NewTunnelWithSettings(rules []Rule, pool *SessionPool, network settings.Net
 			return nil, fmt.Errorf("unknown mapping protocol %q", rule.Protocol)
 		}
 		t.rules[rule.ID] = rule
+	}
+	if pool.target > 1 {
+		go pool.observe(ctx)
 	}
 	return t, nil
 }
@@ -375,6 +385,15 @@ func (t *Tunnel) ListenerAddr(ruleID string) (net.Addr, error) {
 	return ln.Addr(), nil
 }
 
+// MinSessions keeps explicitly pinned listeners available during auto scaling.
+func (t *Tunnel) MinSessions() int {
+	minimum := 1
+	for _, rule := range t.rules {
+		minimum = max(minimum, rule.SessionSlot)
+	}
+	return minimum
+}
+
 func (t *Tunnel) configureTCPConn(conn net.Conn) {
 	if tcpConn, ok := conn.(*net.TCPConn); ok {
 		_ = tcpConn.SetKeepAlive(true)
@@ -389,13 +408,35 @@ func (t *Tunnel) Stats() Stats {
 	if active < 0 {
 		active = 0
 	}
-	return Stats{
+	stats := Stats{
 		ActiveStreams: active,
 		TotalStreams:  t.totalStreams.Load(),
 		BytesSent:     t.bytesSent.Load(),
 		BytesReceived: t.bytesReceived.Load(),
 		UDPDropped:    t.udpDropped.Load(),
+		UDPMoves:      t.udpMoves.Load(),
+		BondedStreams: t.bonded.Load(),
 	}
+	if t.bond != nil {
+		stats.BondPaths = t.bond.PathCount()
+	}
+	return stats
+}
+
+type TCPBond interface {
+	TCPPeer
+	PathCount() int
+}
+
+// UseBond installs the optional tunnel-wide QUIC connection before startup.
+// Its logical TCP streams live until the tunnel closes, not an individual slot.
+func (t *Tunnel) UseBond(b TCPBond) {
+	t.bond = b
+	b.OnTCP(func(ch datachannel.ReadWriteCloserDeadliner) {
+		t.bonded.Add(1)
+		defer t.bonded.Add(-1)
+		t.acceptChannel(t.ctx, ch)
+	})
 }
 
 func (t *Tunnel) SetSecurityPolicy(policy SecurityPolicy) {
@@ -407,6 +448,7 @@ func (t *Tunnel) SetSecurityPolicy(policy SecurityPolicy) {
 func (t *Tunnel) AddSession(id string, peer TCPPeer) {
 	ctx, cancel := context.WithCancel(t.ctx)
 	s := &session{id: id, peer: peer, ctx: ctx, cancel: cancel}
+	s.udpCtx, s.moveUDP = context.WithCancel(ctx)
 	peer.OnTCP(func(ch datachannel.ReadWriteCloserDeadliner) {
 		s.active.Add(1)
 		defer s.active.Add(-1)
@@ -416,7 +458,7 @@ func (t *Tunnel) AddSession(id string, peer TCPPeer) {
 		datagrams.OnUDP(func(target string, ch datachannel.ReadWriteCloserDeadliner) {
 			s.active.Add(1)
 			defer s.active.Add(-1)
-			t.acceptUDP(ctx, target, ch)
+			t.acceptUDP(s, target, ch)
 		})
 	}
 	t.pool.add(s)
@@ -446,30 +488,71 @@ func (t *Tunnel) acceptLoop(rule Rule, listener net.Listener) {
 	}
 }
 
+// Retry only the channel open. After the target has been written the peer may
+// already have dialled it, even if the local write reports an error.
+func (t *Tunnel) openTCP(s *session, pinned bool) (*session, datachannel.ReadWriteCloserDeadliner, error) {
+	timeout := time.Duration(t.network.TransportTimeoutSeconds) * time.Second
+	retry := !pinned && t.pool.SessionCount() > 1
+	end := time.Now().Add(timeout)
+	if retry {
+		timeout = min(timeout/2, 2*time.Second)
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, timeout)
+	ch, err := s.peer.OpenTCP(ctx)
+	cancel()
+	if err != nil && retry && t.ctx.Err() == nil {
+		if other := t.pool.acquire(0, s, false); other != nil {
+			logging.Debugf("[pool] open on %s failed (%v), retrying on %s", s.id, err, other.id)
+			s.active.Add(-1)
+			s = other
+			ctx, cancel = context.WithDeadline(s.ctx, end)
+			ch, err = s.peer.OpenTCP(ctx)
+			cancel()
+		}
+	}
+	return s, ch, err
+}
+
 func (t *Tunnel) forward(s *session, conn net.Conn, rule Rule) {
-	defer s.active.Add(-1)
 	if t.official != nil {
+		defer s.active.Add(-1)
 		t.official.forward(s.ctx, conn, rule)
 		return
 	}
-	ctx, cancel := context.WithTimeout(s.ctx, time.Duration(t.network.TransportTimeoutSeconds)*time.Second)
-	ch, err := s.peer.OpenTCP(ctx)
-	cancel()
+	if rule.SessionSlot == 0 && t.bond != nil && t.bond.PathCount() > 0 {
+		ctx, cancel := context.WithTimeout(t.ctx, time.Duration(t.network.TransportTimeoutSeconds)*time.Second)
+		ch, err := t.bond.OpenTCP(ctx)
+		cancel()
+		if err == nil {
+			s.active.Add(-1)
+			t.bonded.Add(1)
+			defer t.bonded.Add(-1)
+			t.forwardChannel(t.ctx, ch, conn, rule)
+			return
+		}
+		logging.Warnf("[pool] opening bonded stream failed, using a single path: %v", err)
+	}
+	s, ch, err := t.openTCP(s, rule.SessionSlot != 0)
+	defer s.active.Add(-1)
 	if err != nil {
 		_ = conn.Close()
 		logging.Warnf("[tunnel] open tcp channel on session %s: %v", s.id, err)
 		return
 	}
-	defer t.closeChannel(s.ctx, ch)
+	t.forwardChannel(s.ctx, ch, conn, rule)
+}
+
+func (t *Tunnel) forwardChannel(ctx context.Context, ch datachannel.ReadWriteCloserDeadliner, conn net.Conn, rule Rule) {
+	defer t.closeChannel(ctx, ch)
 	defer conn.Close()
-	stop := context.AfterFunc(s.ctx, func() { interrupt(ch, conn) })
+	stop := context.AfterFunc(ctx, func() { interrupt(ch, conn) })
 	defer stop()
 	_ = ch.SetWriteDeadline(time.Now().Add(time.Duration(t.network.TransportTimeoutSeconds) * time.Second))
 	target := net.JoinHostPort(rule.TargetHost, strconv.Itoa(rule.TargetPort))
 	if _, err := ch.WriteDataChannel([]byte(target), true); err != nil {
 		return
 	}
-	t.bridge(s.ctx, conn, ch)
+	t.bridge(ctx, conn, ch)
 }
 
 // The first text message names the target. Subsequent messages are binary,
@@ -581,7 +664,7 @@ func (t *Tunnel) bridge(ctx context.Context, conn net.Conn, ch tcpChannel) {
 			timer.Reset(idleTimeout)
 		}
 	}
-	go func() { sendDone <- t.sendTCP(conn, ch, progress) }()
+	go func() { sendDone <- t.sendTCP(ctx, conn, ch, progress) }()
 	go func() { recvDone <- t.receiveTCP(conn, ch, peerEOF, progress) }()
 
 	var idle <-chan time.Time
@@ -622,12 +705,31 @@ func (t *Tunnel) bridge(ctx context.Context, conn net.Conn, ch tcpChannel) {
 	}
 }
 
-func (t *Tunnel) sendTCP(conn net.Conn, ch tcpChannel, progress func()) error {
+func (t *Tunnel) sendTCP(ctx context.Context, conn net.Conn, ch tcpChannel, progress func()) error {
 	buf := streamBufPool.Get().(*[32 << 10]byte)
 	defer streamBufPool.Put(buf)
+	var last time.Time
+	var volume int
 	for {
-		n, err := conn.Read(buf[:])
+		chunk := buf[:]
+		lim := t.pool.budget.limiter.Load()
+		if lim != nil {
+			chunk = chunk[:lim.Burst()]
+		}
+		n, err := conn.Read(chunk)
 		if n > 0 {
+			if lim != nil {
+				if time.Since(last) >= burstWindow {
+					volume = 0
+				}
+				last = time.Now()
+				volume += n
+				if volume > bulkBytes {
+					if waitErr := lim.WaitN(ctx, n); waitErr != nil {
+						return waitErr
+					}
+				}
+			}
 			written, writeErr := ch.Write(buf[:n])
 			t.bytesSent.Add(uint64(written))
 			if writeErr != nil {

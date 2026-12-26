@@ -33,6 +33,7 @@ type wanProfile struct {
 	reorderRate float64
 	reorderLead time.Duration
 	rateMbps    float64
+	returnMbps  float64 // optional ACK path rate for a downlink trial
 }
 
 type queuedPacket struct {
@@ -231,13 +232,7 @@ func (c *wanUDPConn) flushLoop() {
 }
 
 func newEmulatedWebRTCAPI(network settings.Network, link *wanLink) *webrtc.API {
-	s := webrtc.SettingEngine{LoggerFactory: newPionLoggerFactory()}
-	s.DetachDataChannels()
-	s.EnableDataChannelBlockWrite(true)
-	s.SetSCTPMaxReceiveBufferSize(uint32(network.SCTPReceiveBufferBytes))
-	s.SetSCTPMinCwnd(uint32(network.SCTPMinCwndBytes))
-	s.SetSCTPCwndCAStep(uint32(network.SCTPCwndCAStepBytes))
-	s.SetSCTPRTOMax(time.Duration(network.SCTPRTOMaxMS) * time.Millisecond)
+	s := webRTCSettings(network)
 	if stdNet, err := stdnet.NewNet(); err == nil {
 		s.SetNet(&wanNet{Net: stdNet, bufferBytes: network.UDPBufferBytes, link: link})
 	}
@@ -245,13 +240,21 @@ func newEmulatedWebRTCAPI(network settings.Network, link *wanLink) *webrtc.API {
 }
 
 func localWANPeerPair(t testing.TB, network settings.Network, linkA, linkZ *wanLink) (*Peer, *Peer) {
+	return localWANPair(t, network, linkA, linkZ, nil, nil)
+}
+
+func localWANPair(t testing.TB, network settings.Network, linkA, linkZ *wanLink, left, right *Bond) (*Peer, *Peer) {
 	t.Helper()
-	makePeer := func(link *wanLink) *Peer {
+	makePeer := func(link *wanLink, bond *Bond) *Peer {
 		var qc *tls.Certificate
 		cfg := webrtc.Configuration{}
 		if useQUIC(network, false) {
 			var err error
-			qc, err = quicCertificate()
+			if bond == nil {
+				qc, err = quicCertificate()
+			} else {
+				qc, err = bond.certificate()
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -262,13 +265,14 @@ func localWANPeerPair(t testing.TB, network settings.Network, linkA, linkZ *wanL
 			t.Fatal(err)
 		}
 		p := newPeer(nil, network)
+		p.bond = bond
 		p.quicCert = qc
 		p.attachPeerConnection(pc)
 		pc.OnDataChannel(p.acceptDataChannel)
 		t.Cleanup(func() { _ = p.Close() })
 		return p
 	}
-	a, z := makePeer(linkA), makePeer(linkZ)
+	a, z := makePeer(linkA, left), makePeer(linkZ, right)
 	control, err := a.pc.CreateDataChannel("control", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -363,7 +367,11 @@ func runWANTrial(t *testing.T, enableQUIC bool, prof wanProfile, bulkSize int) {
 		}
 	}()
 
-	linkA := newWANLink(prof, 42)
+	reverse := prof
+	if prof.returnMbps > 0 {
+		reverse.rateMbps = prof.returnMbps
+	}
+	linkA := newWANLink(reverse, 42)
 	linkZ := newWANLink(prof, 1337)
 	a, z := localWANPeerPair(t, network, linkA, linkZ)
 
@@ -508,17 +516,24 @@ func runWANTrial(t *testing.T, enableQUIC bool, prof wanProfile, bulkSize int) {
 
 	zStats := z.ConnectionStats()
 	protoName := "sctp"
-	extra := ""
-	if enableQUIC && zStats.QUIC != nil {
+	if enableQUIC {
 		protoName = "quic"
-		extra = fmt.Sprintf("quic_lost=%d srtt=%.1fms", zStats.QUIC.PacketsLost, zStats.QUIC.SmoothedRTTMs)
-	} else if zStats.SCTP != nil {
-		extra = fmt.Sprintf("sctp_cwnd=%dKiB srtt=%.1fms", zStats.SCTP.CongestionWindowBytes>>10, zStats.SCTP.SmoothedRTTMs)
 	}
-	t.Logf("%-18s %-4s | 1-stream: %6.1f Mbps (%5.2fs) | 4-stream: %6.1f Mbps (%5.2fs) | probe(n=%2d fail=%d) p50=%4dms p95=%4dms max=%4dms | %s | sim_drop=%d/%d",
+	if zStats.TCPProtocol != protoName {
+		t.Fatalf("requested %s, negotiated %q", protoName, zStats.TCPProtocol)
+	}
+	var extra string
+	if enableQUIC {
+		extra = fmt.Sprintf("quic_lost=%d srtt=%.1fms", zStats.QUIC.PacketsLost, zStats.QUIC.SmoothedRTTMs)
+	} else {
+		// The local fixture skips the signaling callback that caches the ICE pair.
+		st := z.pc.SCTP().Stats()
+		extra = fmt.Sprintf("sctp_cwnd=%dKiB rwnd=%dKiB srtt=%.1fms", st.CongestionWindow>>10, st.ReceiverWindow>>10, st.SmoothedRoundTripTime*1000)
+	}
+	t.Logf("%-18s %-4s | 1-stream: %6.1f Mbps (%5.2fs) | 4-stream: %6.1f Mbps (%5.2fs) | probe(n=%2d fail=%d) p50=%4dms p95=%4dms max=%4dms | %s | sim_drop=%d/%d return_packets=%d",
 		prof.name, protoName, mbps1, dur1.Seconds(), mbps4, dur4.Seconds(),
 		len(probeLatencies), probeFailures, p50.Milliseconds(), p95.Milliseconds(), pmax.Milliseconds(),
-		extra, linkZ.dropped.Load(), linkZ.sent.Load())
+		extra, linkZ.dropped.Load(), linkZ.sent.Load(), linkA.sent.Load())
 }
 
 func TestWANTransportMatrix(t *testing.T) {
@@ -532,6 +547,7 @@ func TestWANTransportMatrix(t *testing.T) {
 	profiles := []wanProfile{
 		{name: "loopback", oneWayDelay: 0, rateMbps: 0},
 		{name: "wan_160ms_clean", oneWayDelay: 80 * time.Millisecond, rateMbps: 150},
+		{name: "wan_160ms_asymmetric", oneWayDelay: 80 * time.Millisecond, rateMbps: 150, returnMbps: 2},
 		{name: "wan_160ms_loss0.1", oneWayDelay: 80 * time.Millisecond, lossRate: 0.001, rateMbps: 150},
 		{name: "wan_160ms_loss0.5", oneWayDelay: 80 * time.Millisecond, lossRate: 0.005, rateMbps: 150},
 		{name: "wan_160ms_loss1.0", oneWayDelay: 80 * time.Millisecond, lossRate: 0.010, rateMbps: 150},
@@ -850,4 +866,11 @@ func TestWANMixedPoolSmartScheduling(t *testing.T) {
 	if steadyBad > flowSize/2 {
 		t.Fatalf("expected steady-state flows to avoid bad-4, but bad-4 carried %dB (good=%dB)", steadyBad, steadyGood)
 	}
+}
+
+func TestQUICUDPAssociationSurvivesPathLoss(t *testing.T) {
+	testUDPPathLoss(t, func(t testing.TB, n settings.Network) (*Peer, *Peer) {
+		n.EnableQUIC = settings.BoolPtr(true)
+		return localWANPeerPair(t, n, newWANLink(wanProfile{}, 1), newWANLink(wanProfile{}, 2))
+	}, false)
 }

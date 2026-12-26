@@ -145,3 +145,15 @@ func TestEvaluateQUICQuality(t *testing.T) {
 		t.Fatal("40% path probe timeouts should mark stalled")
 	}
 }
+
+func TestProbeRecoveryUsesRecentSamples(t *testing.T) {
+	p := Peer{pathProbe: PathProbeStats{Samples: 10000, Timeouts: 100}, probeMisses: 0x1f}
+	if !p.recentProbe().degraded() {
+		t.Fatal("lifetime successes masked a recent outage")
+	}
+	p.probeMisses = 0
+	p.pathProbe.Timeouts = 5000
+	if p.recentProbe().degraded() {
+		t.Fatal("historical timeouts kept a recovered path out of service")
+	}
+}

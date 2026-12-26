@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wsyzxjn/uulink/pkg/settings"
 	"github.com/wsyzxjn/uulink/pkg/tunnel"
 )
 
@@ -28,7 +29,7 @@ func TestOfficialModeUsesOneTCPSession(t *testing.T) {
 }
 
 func TestShareSlotsStartAndRetryIndependently(t *testing.T) {
-	set := newSessionSet(context.Background())
+	set := newSessionSet(context.Background(), false)
 	defer set.closeAll()
 	sender, receiver := net.Pipe()
 	defer receiver.Close()
@@ -85,7 +86,7 @@ func TestShareSlotsStartAndRetryIndependently(t *testing.T) {
 }
 
 func TestShareSlotsStopWhenAllFailuresArePermanent(t *testing.T) {
-	set := newSessionSet(context.Background())
+	set := newSessionSet(context.Background(), false)
 	defer set.closeAll()
 	set.startShareSlots([]shareEntry{{ID: "one"}, {ID: "two"}},
 		func(context.Context, int, shareEntry) (*sessionRuntime, error) {
@@ -104,7 +105,7 @@ func TestShareSlotsStopWhenAllFailuresArePermanent(t *testing.T) {
 func TestSessionRepairKeepsHealthySession(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	set := newSessionSet(ctx)
+	set := newSessionSet(ctx, false)
 	defer set.closeAll()
 	healthy := &sessionRuntime{id: "healthy", done: make(chan struct{})}
 	failed := &sessionRuntime{id: "failed", done: make(chan struct{})}
@@ -135,5 +136,42 @@ func TestSessionRepairKeepsHealthySession(t *testing.T) {
 	case <-healthy.done:
 	default:
 		t.Fatal("shutdown did not close the healthy session")
+	}
+}
+
+func TestPrimaryLossPreservesSurvivorsUntilLastPathLeaves(t *testing.T) {
+	pool := tunnel.NewSessionPool(3, nil)
+	tun, err := tunnel.NewTunnelWithSettings(nil, pool, settings.Defaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tun.Stop()
+	for _, id := range []string{"primary", "second", "third"} {
+		tun.AddSession(id, &measuredPeer{})
+	}
+	paths := pool.Sessions()
+	lost := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- survivePrimaryLoss(t.Context(), pool, func() { close(lost) }, errTransportLost)
+	}()
+	<-lost
+	if paths[0].Context.Err() == nil || paths[1].Context.Err() != nil || paths[2].Context.Err() != nil {
+		t.Fatal("primary loss did not isolate the failed path")
+	}
+	tun.AddSession("replacement", &measuredPeer{})
+	pool.RemoveSession("second")
+	pool.RemoveSession("third")
+	if left := pool.Sessions(); len(left) != 1 || left[0].Slot != 1 || left[0].Context.Err() != nil {
+		t.Fatalf("expected a live replacement in slot 1, got %+v", left)
+	}
+	pool.RemoveSession("replacement")
+	select {
+	case err := <-done:
+		if !errors.Is(err, errTransportLost) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("did not return to room recovery")
 	}
 }

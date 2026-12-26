@@ -185,3 +185,29 @@ func TestQUICDatagramUDPMapping(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// Verify the live controllers on both endpoints. In particular this also
+// covers the separate QUIC connection used for bonded TCP.
+func TestQUICBBRv3(t *testing.T) {
+	n := settings.Defaults()
+	n.BondTCP = true
+	l, r := NewBond(t.Context()), NewBond(t.Context())
+	left, right := localWANPair(t, n, newWANLink(wanProfile{}, 1), newWANLink(wanProfile{}, 2), l, r)
+	for _, p := range []*Peer{left, right} {
+		p.mu.Lock()
+		tr := p.quic
+		p.mu.Unlock()
+		p.bond.mu.Lock()
+		bond := p.bond.transport
+		p.bond.mu.Unlock()
+		for name, session := range map[string]quicTCP{"ordinary": tr, "bonded": bond} {
+			q, ok := session.(*quicSession)
+			if !ok {
+				t.Fatalf("%s QUIC connection missing", name)
+			}
+			if got := q.conn.CongestionControlV1(); got != "bbrv3" {
+				t.Fatalf("%s congestion controller = %q, want bbrv3", name, got)
+			}
+		}
+	}
+}

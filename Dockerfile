@@ -44,7 +44,7 @@ RUN apk add --no-cache ca-certificates tzdata \
 
 COPY --from=build /out/uulink /usr/local/bin/uulink
 COPY config.example.json config.advanced.example.json /usr/local/share/uulink/
-COPY docs/configuration.md /usr/local/share/uulink/docs/configuration.md
+COPY docs/configuration.md docs/multisession.md docs/quicquic-go-LICENSE /usr/local/share/uulink/docs/
 
 # uulink resolves the default -config path relative to the working directory and
 # rewrites that file after login or accountless device registration, so /data

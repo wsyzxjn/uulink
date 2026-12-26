@@ -7,14 +7,24 @@ import (
 )
 
 func (t *ICETransport) OpenQUICEndpoint(bufferBytes int) (net.Conn, error) {
+	return t.openUULinkEndpoint(bufferBytes, func(packet []byte) bool {
+		return mux.MatchRange(64, 127, packet) || mux.MatchRange(192, 255, packet)
+	})
+}
+
+func (t *ICETransport) OpenBondEndpoint(bufferBytes int, tag byte) (net.Conn, error) {
+	return t.openUULinkEndpoint(bufferBytes, func(packet []byte) bool {
+		return len(packet) > 1 && packet[0] == tag
+	})
+}
+
+func (t *ICETransport) openUULinkEndpoint(bufferBytes int, match mux.MatchFunc) (net.Conn, error) {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 	if t.mux == nil || t.State() == ICETransportStateClosed {
 		return nil, net.ErrClosed
 	}
-	ep := t.mux.NewEndpoint(func(packet []byte) bool {
-		return mux.MatchRange(64, 127, packet) || mux.MatchRange(192, 255, packet)
-	})
+	ep := t.mux.NewEndpoint(match)
 	if bufferBytes > 0 {
 		ep.SetLimitSize(bufferBytes)
 	}

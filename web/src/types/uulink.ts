@@ -34,6 +34,7 @@ export interface NetworkSettings {
   udp_idle_timeout_seconds?: number;
   path_probe_interval_seconds?: number;
   enable_quic?: boolean | null;
+  bond_tcp?: boolean;
   sctp_receive_buffer_bytes?: number;
   sctp_min_cwnd_bytes?: number;
   sctp_cwnd_ca_step_bytes?: number;
@@ -43,6 +44,7 @@ export interface NetworkSettings {
 
 export interface DashboardStatus {
   api_version?: number;
+  quic_available?: boolean;
   version: string;
   commit: string;
   build_date: string;
@@ -138,6 +140,10 @@ interface SCTPStats {
 
 interface SessionTelemetry {
   id: string;
+  queue_delay_ms?: number;
+  busy?: boolean;
+  bond_bytes_sent?: number;
+  bond_bytes_received?: number;
   tcp_protocol?: "sctp" | "quic";
   quic?: {
     bytes_sent: number;
@@ -197,6 +203,10 @@ export interface ManagedTunnel {
   active_streams?: number;
   total_streams?: number;
   udp_ingress_dropped?: number;
+  udp_migrations?: number;
+  bulk_send_limit_bytes_per_second?: number;
+  bond_paths?: number;
+  bonded_streams?: number;
   bytes_sent?: number;
   bytes_received?: number;
   tx_bps?: number;

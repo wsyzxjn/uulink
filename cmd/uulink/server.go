@@ -270,7 +270,10 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 		}
 	}
 
+	expandSet := newSessionSet(ctx, cfg.Network.BondTCP && official == nil)
+	defer expandSet.closeAll()
 	p, err := peer.NewControlled(&peer.Config{
+		Bond:        expandSet.bond,
 		Official:    official,
 		VersionName: cfg.Identity().VersionName,
 		Platform:    cfg.Identity().Platform,
@@ -291,18 +294,22 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 		return err
 	}
 	tun.SetSecurityPolicy(policy)
+	if expandSet.bond != nil {
+		tun.UseBond(expandSet.bond)
+	}
 	defer attachTelemetry(ctx, p, pool, tun)()
 	tun.AddSession("primary", p)
 	p.OnModeChange(pool.OnModeDetected)
 
-	expandSet := newSessionSet(ctx)
-	defer expandSet.closeAll()
 	if official != nil {
 		official.OnFrame(tun.UseOfficialMapping(official.SendFrame, false))
 	} else {
 		maxExtra := max(0, min(targetSessions, cfg.Network.SessionLimit)-1)
 		mint := newExpansionMinter(cfg, tun, pool, expandSet, maxExtra, shareOptions, policy)
-		p.OnControlMessage(serveExpandRequests(p, maxExtra, mint))
+		expandSet.bindControl = func(path *peer.Peer) {
+			path.OnControlMessage(serveExpandRequests(path, maxExtra, tun.MinSessions(), mint))
+		}
+		expandSet.bindControl(p)
 	}
 	runErr := make(chan error, 1)
 	monitorPrimary(expandSet.ctx, p, runErr)
@@ -345,6 +352,15 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 	}
 
 	nsDisc := sig.NamespaceDisconnected()
+	primaryLost := func(cause error) error {
+		if ready != nil {
+			return cause
+		}
+		return survivePrimaryLoss(ctx, pool, func() {
+			_ = p.Close()
+			_ = sig.Close()
+		}, cause)
+	}
 	for {
 		select {
 		case <-ready:
@@ -354,16 +370,16 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 			logging.Infof("interrupted, shutting down")
 			return nil
 		case <-sig.Done():
-			return errSignalingClosed
+			return primaryLost(errSignalingClosed)
 		case <-nsDisc:
 			nsDisc = nil
 			if p.ConnectionState() != "connected" {
 				logging.Warnf("[signaling] namespace disconnected before peer connected; refreshing room")
-				return errSignalingClosed
+				return primaryLost(errSignalingClosed)
 			}
 			logging.Infof("[signaling] namespace disconnected while peer active; keeping peer connection")
 		case err := <-runErr:
-			return err
+			return primaryLost(err)
 		}
 	}
 }

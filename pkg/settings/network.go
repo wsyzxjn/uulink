@@ -24,6 +24,7 @@ type Network struct {
 	UDPIdleTimeoutSeconds    int      `json:"udp_idle_timeout_seconds,omitempty"`
 	PathProbeIntervalSeconds int      `json:"path_probe_interval_seconds,omitempty"`
 	EnableQUIC               *bool    `json:"enable_quic,omitempty"`
+	BondTCP                  bool     `json:"bond_tcp,omitempty"`
 	SCTPReceiveBufferBytes   int      `json:"sctp_receive_buffer_bytes,omitempty"`
 	SCTPMinCwndBytes         int      `json:"sctp_min_cwnd_bytes,omitempty"`
 	SCTPCwndCAStepBytes      int      `json:"sctp_cwnd_ca_step_bytes,omitempty"`
@@ -39,6 +40,9 @@ const (
 
 // Resolve validates and fills a copy; it never mutates the caller's configuration.
 func (n Network) Resolve() (Network, error) {
+	if n.BondTCP && !n.QUICEnabled(true) {
+		return Network{}, fmt.Errorf("network.bond_tcp requires QUIC")
+	}
 	for _, field := range []struct {
 		name              string
 		value             *int

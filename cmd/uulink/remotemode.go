@@ -35,7 +35,7 @@ type remoteConfigOptions struct {
 	capability    string
 	p2pTimeout    time.Duration
 	// Relay pool policy, as resolved from -sessions and the config.
-	targetSessions int
+	sessions sessionPolicy
 	// onReady is passed to the controller; see controllerOptions.onReady.
 	onReady func()
 }
@@ -79,18 +79,18 @@ func runRemoteConfigController(ctx context.Context, client *api.Client, cfg *aut
 	lanMotd := firstNonEmpty(options.lanMotd, remoteCfg.LANMOTD)
 	return runController(ctx, client, cfg, secPolicy, controllerOptions{
 		// A logged-in config joins as the user; anything else joins as a guest.
-		shareJoin:      cfg.JWT != "",
-		shareGuest:     cfg.JWT == "",
-		shareID:        remoteCfg.EffectiveShareID(),
-		shareCode:      remoteCfg.EffectiveShareCode(),
-		capability:     options.capability,
-		transportMode:  transportMode,
-		rules:          rules,
-		lanDiscovery:   options.lanDiscovery || remoteCfg.LANMOTD != "",
-		lanMotd:        lanMotd,
-		p2pTimeout:     options.p2pTimeout,
-		targetSessions: options.targetSessions,
-		onReady:        options.onReady,
+		shareJoin:     cfg.JWT != "",
+		shareGuest:    cfg.JWT == "",
+		shareID:       remoteCfg.EffectiveShareID(),
+		shareCode:     remoteCfg.EffectiveShareCode(),
+		capability:    options.capability,
+		transportMode: transportMode,
+		rules:         rules,
+		lanDiscovery:  options.lanDiscovery || remoteCfg.LANMOTD != "",
+		lanMotd:       lanMotd,
+		p2pTimeout:    options.p2pTimeout,
+		sessions:      options.sessions,
+		onReady:       options.onReady,
 	})
 }
 

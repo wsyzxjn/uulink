@@ -11,11 +11,15 @@ import (
 )
 
 const quicAttribute = "a=x-uulink-tcp:quic/1"
+const roamingAttribute = "a=x-uulink-udp:roaming/1"
+const bondAttribute = "a=x-uulink-bond:quic/1"
 
-var ErrQUICUnavailable = errors.New("network.enable_quic requires a QUIC build (python3 build/quic/go.py build -o uulink ./cmd/uulink)")
+var ErrQUICUnavailable = errors.New("network.enable_quic and network.bond_tcp require a QUIC build (python3 build/quic/go.py build -o uulink ./cmd/uulink)")
 
-func ValidateTCPProtocol(enableQUIC *bool, official bool) error {
-	if enableQUIC != nil && *enableQUIC && !official && !quicAvailable {
+func QUICAvailable() bool { return quicAvailable }
+
+func ValidateTCPProtocol(network settings.Network, official bool) error {
+	if (network.QUICEnabled(false) || network.BondTCP) && !official && !quicAvailable {
 		return ErrQUICUnavailable
 	}
 	return nil
@@ -35,6 +39,7 @@ type quicTCP interface {
 }
 
 type QUICStats struct {
+	BytesLost     uint64  `json:"bytes_lost,omitempty"`
 	BytesSent     uint64  `json:"bytes_sent"`
 	BytesReceived uint64  `json:"bytes_received"`
 	PacketsSent   uint64  `json:"packets_sent,omitempty"`
@@ -46,12 +51,16 @@ type QUICStats struct {
 }
 
 func supportsQUIC(desc *webrtc.SessionDescription) bool {
+	return hasAttribute(desc, quicAttribute)
+}
+
+func hasAttribute(desc *webrtc.SessionDescription, attr string) bool {
 	if desc == nil {
 		return false
 	}
 	session, _, _ := strings.Cut(desc.SDP, "\nm=")
 	for line := range strings.SplitSeq(session, "\n") {
-		if strings.TrimSuffix(line, "\r") == quicAttribute {
+		if strings.TrimSuffix(line, "\r") == attr {
 			return true
 		}
 	}
@@ -59,10 +68,29 @@ func supportsQUIC(desc *webrtc.SessionDescription) bool {
 }
 
 func (p *Peer) wireSDP(sdp string, remote *webrtc.SessionDescription) string {
-	if p.quicCert == nil || (remote != nil && !supportsQUIC(remote)) {
+	if p.official != nil {
 		return sdp
 	}
-	return strings.Replace(sdp, "\r\nm=", "\r\n"+quicAttribute+"\r\nm=", 1)
+	var attrs []string
+	if remote == nil || hasAttribute(remote, roamingAttribute) {
+		attrs = append(attrs, roamingAttribute)
+	}
+	if p.quicCert != nil && (remote == nil || supportsQUIC(remote)) {
+		attrs = append(attrs, quicAttribute)
+		if p.bond != nil && (remote == nil || hasAttribute(remote, bondAttribute)) {
+			attrs = append(attrs, bondAttribute)
+		}
+	}
+	if len(attrs) == 0 {
+		return sdp
+	}
+	return strings.Replace(sdp, "\r\nm=", "\r\n"+strings.Join(attrs, "\r\n")+"\r\nm=", 1)
+}
+
+func (p *Peer) SupportsUDPRoaming() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.roaming
 }
 
 func (p *Peer) newPeerConnection(cfg webrtc.Configuration) (*webrtc.PeerConnection, error) {

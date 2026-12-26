@@ -18,7 +18,7 @@ import type {
   NetworkSettings,
 } from "@/types/uulink";
 import { copyToClipboard } from "@/lib/format";
-import { UUButton, UUInput, UUSelect, toast } from "@/components/ui/Primitives";
+import { UUButton, UUInput, UUSelect, UUSwitch, toast } from "@/components/ui/Primitives";
 
 interface SettingsViewProps {
   status: DashboardStatus | null;
@@ -32,6 +32,7 @@ interface SettingsViewProps {
 }
 
 const DEFAULT_NETWORK_FORM = {
+  bondTCP: false,
   sessionLimit: "16",
   apiTimeout: "60",
   transportTimeout: "30",
@@ -55,6 +56,7 @@ function extractSettingsState(config: ConfigPayload | null, statusLevel?: string
     sessions: String(config?.sessions ?? 4),
     logLevel,
     sessionLimit: String(config?.network?.session_limit || 16),
+    bondTCP: config?.network?.bond_tcp ?? false,
     apiTimeout: String(config?.network?.api_timeout_seconds || 60),
     transportTimeout: String(config?.network?.transport_timeout_seconds || 30),
     keepaliveSec: String(config?.network?.keepalive_seconds || 30),
@@ -111,6 +113,7 @@ export function SettingsView({
       if (form.sessionMode !== baseline.sessionMode) changes.session_mode = form.sessionMode;
       if (form.sessions !== baseline.sessions) changes.sessions = Number(form.sessions);
       const network: NetworkSettings = {};
+      if (form.bondTCP !== baseline.bondTCP) network.bond_tcp = form.bondTCP;
       if (form.sessionLimit !== baseline.sessionLimit) {
         network.session_limit = Number(form.sessionLimit);
       }
@@ -271,7 +274,7 @@ export function SettingsView({
                   onValueChange={(sessionMode) => updateForm({ sessionMode })}
                   ariaLabel="中继池策略"
                   options={[
-                    { value: "auto", label: "自动，检测到中继后扩容" },
+                    { value: "auto", label: "自动，按中继负载增减会话" },
                     { value: "manual", label: "手动，固定会话数量" },
                   ]}
                 />
@@ -279,7 +282,8 @@ export function SettingsView({
 
               <div className="field">
                 <label className="field-label">
-                  默认目标会话数 <code>sessions</code>
+                  {form.sessionMode === "auto" ? "自动扩容上限" : "固定目标会话数"}{" "}
+                  <code>sessions</code>
                 </label>
                 <UUInput
                   type="number"
@@ -288,7 +292,7 @@ export function SettingsView({
                   value={form.sessions}
                   onChange={(event) => updateForm({ sessions: event.target.value })}
                   className="font-mono-code"
-                  aria-label="默认目标会话数"
+                  aria-label={form.sessionMode === "auto" ? "自动扩容上限" : "固定目标会话数"}
                 />
               </div>
 
@@ -346,6 +350,29 @@ export function SettingsView({
                 <span className="uu-disclosure-meta">超时、心跳、UDP 缓冲与并发窗口</span>
               </summary>
               <div className="uu-disclosure-body">
+                <div className="switch-row">
+                  <div className="switch-copy">
+                    <div className="switch-title">
+                      TCP 单连接聚合 <code>bond_tcp</code>
+                    </div>
+                    <p className="switch-desc">
+                      {status?.quic_available === false
+                        ? "当前后端未编译 QUIC 支持。"
+                        : config?.network?.enable_quic === false
+                          ? "请先在配置文件中启用 QUIC。"
+                          : "两端开启并重新连接后，未绑定槽位的 TCP 流可跨多条路径传输。路径延迟相差较大时，吞吐可能下降。"}
+                    </p>
+                  </div>
+                  <UUSwitch
+                    checked={form.bondTCP}
+                    onCheckedChange={(bondTCP) => updateForm({ bondTCP })}
+                    disabled={
+                      !form.bondTCP &&
+                      (status?.quic_available === false || config?.network?.enable_quic === false)
+                    }
+                    ariaLabel="TCP 单连接聚合"
+                  />
+                </div>
                 <div className="form-grid form-grid-3">
                   <div className="field">
                     <label className="field-label">

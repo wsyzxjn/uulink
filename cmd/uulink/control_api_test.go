@@ -109,11 +109,13 @@ func TestDashboardServerAPI(t *testing.T) {
 		network string
 		quic    *bool
 		probe   int
+		bond    bool
 	}{
-		{`{"enable_quic":true,"path_probe_interval_seconds":7}`, settings.BoolPtr(true), 7},
-		{`{"enable_quic":false}`, settings.BoolPtr(false), 7},
-		{`{"path_probe_interval_seconds":0}`, settings.BoolPtr(false), 0},
-		{`{"enable_quic":null}`, nil, 0},
+		{`{"enable_quic":true,"path_probe_interval_seconds":7}`, settings.BoolPtr(true), 7, false},
+		{`{"bond_tcp":true}`, settings.BoolPtr(true), 7, true},
+		{`{"enable_quic":false,"bond_tcp":false}`, settings.BoolPtr(false), 7, false},
+		{`{"path_probe_interval_seconds":0}`, settings.BoolPtr(false), 0, false},
+		{`{"enable_quic":null}`, nil, 0, false},
 	} {
 		rec = httptest.NewRecorder()
 		handler.ServeHTTP(rec, authReq(http.MethodPut, "/api/config", bytes.NewBufferString(`{"network":`+update.network+`}`)))
@@ -123,7 +125,7 @@ func TestDashboardServerAPI(t *testing.T) {
 		}
 		quicMatch := (saved.Network.EnableQUIC == nil && update.quic == nil) ||
 			(saved.Network.EnableQUIC != nil && update.quic != nil && *saved.Network.EnableQUIC == *update.quic)
-		if rec.Code != http.StatusOK || !quicMatch || saved.Network.PathProbeIntervalSeconds != update.probe ||
+		if rec.Code != http.StatusOK || !quicMatch || saved.Network.BondTCP != update.bond || saved.Network.PathProbeIntervalSeconds != update.probe ||
 			saved.Hostname != "studio-mac" || len(saved.Mappings) != 2 || len(saved.AllowedPorts) != 3 {
 			t.Fatalf("sparse network update %s was not persisted independently (HTTP %d)", update.network, rec.Code)
 		}
@@ -236,6 +238,7 @@ func TestDashboardConfigUsesLocalLimitsAndSparseUpdates(t *testing.T) {
 		`{"mappings":[{"local_port":1.1,"remote_port":80}]}`,
 		`{"mappings":[{"local_port":8000,"remote_port":80,"session_slot":3}]}`,
 		`{"network":{"session_limit":1}}`,
+		`{"network":{"enable_quic":false,"bond_tcp":true}}`,
 		`{"session_mode":"auto","sessions":4}`,
 		`{"session_mode":"manual","sessions":3}`,
 		`{"sessions":3}`,

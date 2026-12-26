@@ -4,16 +4,21 @@ package peer
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/pion/datachannel"
 	"github.com/pion/webrtc/v4"
 	"github.com/wsyzxjn/uulink/pkg/logging"
 	"github.com/wsyzxjn/uulink/pkg/settings"
@@ -279,7 +284,8 @@ func localPeerPair(t testing.TB, network settings.Network) (*Peer, *Peer) {
 		t.Fatal(err)
 	}
 	a.attachControl(control)
-	negotiate := func(from, to *webrtc.PeerConnection, description webrtc.SessionDescription) {
+	negotiate := func(src, dst *Peer, description webrtc.SessionDescription) {
+		from, to := src.pc, dst.pc
 		gathered := webrtc.GatheringCompletePromise(from)
 		if err := from.SetLocalDescription(description); err != nil {
 			t.Fatal(err)
@@ -289,7 +295,9 @@ func localPeerPair(t testing.TB, network settings.Network) (*Peer, *Peer) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("ICE gathering timeout")
 		}
-		if err := to.SetRemoteDescription(*from.LocalDescription()); err != nil {
+		local := *from.LocalDescription()
+		local.SDP = src.wireSDP(local.SDP, from.RemoteDescription())
+		if err := to.SetRemoteDescription(local); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -297,18 +305,85 @@ func localPeerPair(t testing.TB, network settings.Network) (*Peer, *Peer) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	negotiate(a.pc, z.pc, offer)
+	negotiate(a, z, offer)
 	answer, err := z.pc.CreateAnswer(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	negotiate(z.pc, a.pc, answer)
-	select {
-	case <-a.ControlReady():
-	case <-time.After(10 * time.Second):
-		t.Fatal("control channel readiness timeout")
+	negotiate(z, a, answer)
+	for _, peer := range []*Peer{a, z} {
+		select {
+		case <-peer.ControlReady():
+		case <-time.After(10 * time.Second):
+			t.Fatal("control channel readiness timeout")
+		}
 	}
 	return a, z
+}
+
+type failFirstOpen struct {
+	*Peer
+	attempts *atomic.Int32
+}
+
+func (p *failFirstOpen) OpenTCP(ctx context.Context) (datachannel.ReadWriteCloserDeadliner, error) {
+	if p.attempts.Add(1) == 1 {
+		_ = p.Close()
+	}
+	return p.Peer.OpenTCP(ctx)
+}
+
+func TestRetryBeforeTargetUsesAnotherLivePeer(t *testing.T) {
+	var attempts, requests atomic.Int32
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		// Read the entire POST before committing an HTTP/1 response. A write
+		// may cause net/http to consume the unread part of the request body.
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("request body: %v", err)
+			return
+		}
+		if _, err := w.Write(data); err != nil {
+			t.Errorf("echo body: %v", err)
+		}
+	}))
+	defer target.Close()
+	n := settings.Defaults()
+	rule := tunnel.Rule{ID: "1", TargetHost: "127.0.0.1", TargetPort: target.Listener.Addr().(*net.TCPAddr).Port}
+	local, err := tunnel.NewTunnelWithSettings([]tunnel.Rule{rule}, tunnel.NewSessionPool(2, nil), n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Stop()
+	remote, err := tunnel.NewTunnelWithSettings(nil, tunnel.NewSessionPool(2, nil), n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remote.Stop()
+	for _, id := range []string{"a", "b"} {
+		l, r := localPeerPair(t, n)
+		local.AddSession(id, &failFirstOpen{Peer: l, attempts: &attempts})
+		remote.AddSession(id, r)
+	}
+	if err := local.Start(); err != nil {
+		t.Fatal(err)
+	}
+	addr, err := local.ListenerAddr(rule.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := http.Client{Timeout: 5 * time.Second}
+	body := bytes.Repeat([]byte("write once"), 1024)
+	resp, err := client.Post("http://"+addr.String(), "application/octet-stream", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(resp.Body)
+	if err != nil || !bytes.Equal(out, body) || attempts.Load() != 2 || requests.Load() != 1 {
+		t.Fatalf("read=%v status=%d bytes=%d/%d opens=%d requests=%d", err, resp.StatusCode, len(out), len(body), attempts.Load(), requests.Load())
+	}
 }
 
 // Two TCP connections use two actual WebRTC sessions. Removing one session

@@ -3,6 +3,7 @@ package peer
 import (
 	"context"
 	"errors"
+	"math/bits"
 	"os"
 	"time"
 
@@ -17,6 +18,20 @@ type PathProbeStats struct {
 }
 
 const probeTimeout = 2 * time.Second
+
+func (s PathProbeStats) degraded() bool {
+	return s.Samples >= probeDegradedMinCount && float64(s.Timeouts)/float64(s.Samples) >= probeDegradedTimeout
+}
+
+// Hold p.mu. Keep lifetime counters for telemetry, but old samples must
+// not mask a recent outage or prevent a recovered path from being used.
+func (p *Peer) recentProbe() PathProbeStats {
+	return PathProbeStats{
+		Samples:  min(p.pathProbe.Samples, 16),
+		Timeouts: uint64(bits.OnesCount16(p.probeMisses)),
+		RTTMs:    p.pathProbe.RTTMs,
+	}
+}
 
 func answerPathProbes(ch datachannel.ReadWriteCloserDeadliner) {
 	var buf [20]byte
@@ -58,7 +73,9 @@ func (p *Peer) probePath() {
 		}
 		p.mu.Lock()
 		p.pathProbe.Samples++
+		p.probeMisses <<= 1
 		if err != nil {
+			p.probeMisses |= 1
 			p.pathProbe.Timeouts++
 		} else {
 			p.pathProbe.RTTMs = time.Since(start).Seconds() * 1000

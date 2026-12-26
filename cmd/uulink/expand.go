@@ -49,6 +49,7 @@ type expandMessage struct {
 	UULink    int           `json:"uulink"`
 	Type      string        `json:"type"`
 	Sessions  int           `json:"sessions,omitempty"`
+	Minimum   int           `json:"minimum,omitempty"`
 	Shares    []expandShare `json:"shares,omitempty"`
 	Message   string        `json:"message,omitempty"`
 }
@@ -93,11 +94,14 @@ func sendExpandMessage(p controlSender, msg *expandMessage) error {
 
 // expandNegotiator collects the peer's reply to one expansion request.
 type expandNegotiator struct {
-	mu        sync.Mutex
-	requestMu sync.Mutex
-	next      uint64
-	active    string
-	result    chan *expandMessage
+	mu          sync.Mutex
+	requestMu   sync.Mutex
+	next        uint64
+	active      string
+	result      chan *expandMessage
+	minimum     int
+	limit       int
+	nextControl int
 }
 
 func newExpandNegotiator() *expandNegotiator {
@@ -158,6 +162,9 @@ func (n *expandNegotiator) requestContext(ctx context.Context, p controlSender, 
 	}
 	select {
 	case msg := <-result:
+		if msg.Sessions > 0 {
+			n.limit = msg.Sessions
+		}
 		if msg.Type == expandTypeError {
 			return nil, fmt.Errorf("peer declined to expand the pool: %s", msg.Message)
 		}
@@ -174,6 +181,7 @@ func (n *expandNegotiator) requestContext(ctx context.Context, p controlSender, 
 			}
 			seen[share.ID] = true
 		}
+		n.minimum = msg.Minimum
 		return msg.Shares, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -187,7 +195,7 @@ type expandMinter func(extra int) ([]expandShare, error)
 
 // Requests are replayable. The minter reconciles a bounded set of room slots,
 // so repeated requests repair failed rooms instead of leaking guest identities.
-func serveExpandRequests(p controlSender, maxExtra int, mint expandMinter) func([]byte) {
+func serveExpandRequests(p controlSender, maxExtra, minimum int, mint expandMinter) func([]byte) {
 	var previous *expandMessage
 	return func(data []byte) {
 		msg, ok := parseExpandMessage(data)
@@ -199,7 +207,7 @@ func serveExpandRequests(p controlSender, maxExtra int, mint expandMinter) func(
 			return
 		}
 		extra := min(msg.Sessions, maxExtra, maxExpandSessions)
-		reply := &expandMessage{RequestID: msg.RequestID, Type: expandTypeOffer}
+		reply := &expandMessage{RequestID: msg.RequestID, Type: expandTypeOffer, Minimum: minimum, Sessions: maxExtra + 1}
 		if extra <= 0 {
 			reply.Type = expandTypeError
 			reply.Message = "this endpoint is configured for a single session"
@@ -228,7 +236,9 @@ func newExpansionMinter(cfg *auth.Config, tun *tunnel.Tunnel, pool *tunnel.Sessi
 		rt     *sessionRuntime
 		share  expandShare
 	}
-	slots := make([]slot, maxExtra)
+	// The last slot can replace the original room only after it has left
+	// the pool. Waiting rooms count against the same bound as live rooms.
+	slots := make([]slot, maxExtra+1)
 	for i := range slots {
 		slots[i].config = *cfg
 		slots[i].config.UnboundClientID = ""
@@ -254,10 +264,17 @@ func newExpansionMinter(cfg *auth.Config, tun *tunnel.Tunnel, pool *tunnel.Sessi
 		if err := set.ctx.Err(); err != nil {
 			return nil, err
 		}
-		extra = min(extra, len(slots))
+		available := slots
+		for _, s := range pool.Sessions() {
+			if s.ID == "primary" {
+				available = slots[:maxExtra]
+				break
+			}
+		}
+		extra = min(extra, len(available))
 		shares := make([]expandShare, 0, extra)
 		free := make([]int, 0, len(slots))
-		for i, slot := range slots {
+		for i, slot := range available {
 			if slot.rt == nil {
 				free = append(free, i)
 				continue
@@ -412,9 +429,41 @@ func (t *poolHealthTracker) evaluate(now time.Time, sessions []tunnel.SessionHea
 	return nil
 }
 
+// Bind the request to the chosen path so losing it unblocks the repair loop.
+func (n *expandNegotiator) requestFromPool(ctx context.Context, pool *tunnel.SessionPool, missing int) ([]expandShare, error) {
+	live := pool.Sessions()
+	if len(live) == 0 {
+		return nil, errTransportLost
+	}
+	// A broken control channel can coexist with working TCP streams. Rotate
+	// away from the failed channel without discarding the underlying path.
+	path := live[n.nextControl%len(live)]
+	p, ok := path.Peer.(interface {
+		controlSender
+		ControlReady() <-chan struct{}
+	})
+	if !ok {
+		return nil, fmt.Errorf("session %s has no control channel", path.ID)
+	}
+	n.nextControl = (n.nextControl + 1) % len(live)
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(path.Context, cancel)
+	defer stop()
+	select {
+	case <-reqCtx.Done():
+		return nil, reqCtx.Err()
+	case <-p.ControlReady():
+	case <-time.After(expandChannelTimeout):
+		return nil, fmt.Errorf("control channel readiness timeout")
+	}
+	shares, err := n.requestContext(reqCtx, p, missing)
+	return shares, err
+}
+
 // maintainControllerPool is the sole repair coordinator. It retries partial
 // expansion with capped backoff and never rejoins an already healthy room.
-func maintainControllerPool(client *api.Client, cfg *auth.Config, n *expandNegotiator, p *peer.Peer, tun *tunnel.Tunnel, pool *tunnel.SessionPool, set *sessionSet, target int, mode peer.TransportMode, p2pTimeout time.Duration, policy tunnel.SecurityPolicy) error {
+func maintainControllerPool(client *api.Client, cfg *auth.Config, n *expandNegotiator, tun *tunnel.Tunnel, pool *tunnel.SessionPool, set *sessionSet, sessions sessionPolicy, mode peer.TransportMode, p2pTimeout time.Duration, policy tunnel.SecurityPolicy) error {
 	if !set.begin() {
 		return nil
 	}
@@ -424,6 +473,7 @@ func maintainControllerPool(client *api.Client, cfg *auth.Config, n *expandNegot
 	}
 	known := make(map[string]*sessionRuntime)
 	healthTracker := newPoolHealthTracker()
+	demand := poolDemand{policy: sessions}
 	return reconcileLoop(set.ctx, func(ctx context.Context) error {
 		for id, rt := range known {
 			select {
@@ -432,7 +482,23 @@ func maintainControllerPool(client *api.Client, cfg *auth.Config, n *expandNegot
 			default:
 			}
 		}
-		before := pool.SessionCount()
+		live := pool.Sessions()
+		before := len(live)
+		if n.limit > 0 {
+			demand.policy.target = min(sessions.target, n.limit)
+		}
+		minimum := max(tun.MinSessions(), n.minimum)
+		if tun.Stats().BondedStreams > 0 {
+			minimum = max(2, minimum)
+		}
+		target, retire := demand.evaluate(time.Now(), live, minimum)
+		if retire != "" {
+			if pool.RemoveIdleSession(retire) {
+				logging.Infof("[pool] retiring idle session %s (target=%d cap=%d)", retire, target, sessions.target)
+				set.remove(retire)
+			}
+			return nil
+		}
 		if before >= target {
 			evictable := make(map[string]bool, len(known))
 			bySessionID := make(map[string]string, len(known))
@@ -450,15 +516,8 @@ func maintainControllerPool(client *api.Client, cfg *auth.Config, n *expandNegot
 			}
 			return nil
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-p.ControlReady():
-		case <-time.After(expandChannelTimeout):
-			return fmt.Errorf("control channel readiness timeout")
-		}
 		// The peer mints and this side joins every missing room in parallel.
-		shares, err := n.requestContext(ctx, p, target-before)
+		shares, err := n.requestFromPool(ctx, pool, target-before)
 		if err != nil {
 			return err
 		}

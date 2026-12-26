@@ -8,9 +8,78 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/datachannel"
 	"github.com/wsyzxjn/uulink/pkg/proto/gvpb"
 	"github.com/wsyzxjn/uulink/pkg/settings"
 )
+
+type openingPeer struct {
+	TCPPeer
+	err     error
+	calls   int
+	channel datachannel.ReadWriteCloserDeadliner
+}
+
+func (p *openingPeer) OpenTCP(context.Context) (datachannel.ReadWriteCloserDeadliner, error) {
+	p.calls++
+	return p.channel, p.err
+}
+
+type failedTarget struct {
+	net.Conn
+	address string
+}
+
+func (c *failedTarget) WriteDataChannel(b []byte, _ bool) (int, error) {
+	c.address = string(b)
+	return len(b), io.ErrClosedPipe
+}
+
+func (c *failedTarget) ReadDataChannel([]byte) (int, bool, error) { return 0, false, io.EOF }
+
+func TestAmbiguousTargetWriteIsNeverRetried(t *testing.T) {
+	pool := NewSessionPool(2, nil)
+	tun, err := NewTunnelWithSettings(nil, pool, settings.Defaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tun.Stop()
+	wire, receiver := net.Pipe()
+	defer receiver.Close()
+	ch := &failedTarget{Conn: wire}
+	alternate := &openingPeer{}
+	pool.add(&session{ctx: t.Context(), peer: &openingPeer{channel: ch}})
+	pool.add(&session{ctx: t.Context(), peer: alternate})
+	client, c := net.Pipe()
+	defer client.Close()
+	tun.forward(pool.acquireSlot(1), c, Rule{TargetHost: "127.0.0.1", TargetPort: 18080})
+	if ch.address != "127.0.0.1:18080" || alternate.calls != 0 {
+		t.Fatalf("target=%q retries=%d", ch.address, alternate.calls)
+	}
+}
+
+func TestTCPRetriesOnlyUnpinnedOpen(t *testing.T) {
+	for _, pinned := range []bool{true, false} {
+		pool := NewSessionPool(2, nil)
+		tun, err := NewTunnelWithSettings(nil, pool, settings.Defaults())
+		if err != nil {
+			t.Fatal(err)
+		}
+		first, second := &openingPeer{err: io.ErrClosedPipe}, &openingPeer{}
+		a, b := &session{peer: first, ctx: t.Context()}, &session{peer: second, ctx: t.Context()}
+		pool.add(a)
+		pool.add(b)
+		used, _, err := tun.openTCP(pool.acquireSlot(1), pinned)
+		used.active.Add(-1)
+		tun.Stop()
+		if first.calls != 1 || pinned && (err == nil || second.calls != 0 || used != a) || !pinned && (err != nil || second.calls != 1 || used != b) {
+			t.Fatalf("pinned=%t: attempts=%d,%d error=%v", pinned, first.calls, second.calls, err)
+		}
+		if a.active.Load() != 0 || b.active.Load() != 0 {
+			t.Fatal("leaked a stream reservation")
+		}
+	}
+}
 
 func TestTunnelRejectsStartAfterStop(t *testing.T) {
 	tun, err := NewTunnelWithSettings([]Rule{{ID: "1"}}, NewSessionPool(1, nil), settings.Network{})

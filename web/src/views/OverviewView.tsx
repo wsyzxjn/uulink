@@ -404,6 +404,19 @@ export function OverviewView({
                         <span>
                           会话 {tunnel.active_sessions ?? "—"}/{tunnel.sessions}
                         </span>
+                        {!!tunnel.bond_paths && (
+                          <span>
+                            聚合 {tunnel.bond_paths} 条路径 · {tunnel.bonded_streams ?? 0} 条流
+                          </span>
+                        )}
+                        {!!tunnel.udp_migrations && (
+                          <span>UDP 迁移 {tunnel.udp_migrations} 次</span>
+                        )}
+                        {!!tunnel.bulk_send_limit_bytes_per_second && (
+                          <span>
+                            大流量发送上限 {formatRate(tunnel.bulk_send_limit_bytes_per_second)}
+                          </span>
+                        )}
                       </div>
                     )}
 
@@ -425,9 +438,11 @@ export function OverviewView({
                                 <th scope="col">活跃流</th>
                                 <th scope="col">TCP 承载</th>
                                 <th scope="col">平滑 RTT</th>
+                                <th scope="col">估计排队</th>
                                 <th scope="col">探测超时 / 总数</th>
                                 <th scope="col">SCTP 拥塞窗口</th>
                                 {hasQUIC && <th scope="col">QUIC 丢包数</th>}
+                                {!!tunnel.bond_paths && <th scope="col">聚合收 / 发</th>}
                                 <th scope="col">ICE 收 / 发</th>
                               </tr>
                             </thead>
@@ -453,7 +468,10 @@ export function OverviewView({
                                         }[session.ice.route] ?? session.ice.route)
                                       : "—"}
                                   </td>
-                                  <td>{session.active_streams}</td>
+                                  <td>
+                                    {session.active_streams}
+                                    {session.busy ? " · 繁忙" : ""}
+                                  </td>
                                   <td>{session.tcp_protocol?.toUpperCase() ?? "—"}</td>
                                   <td>
                                     {formatRTT(
@@ -461,6 +479,7 @@ export function OverviewView({
                                         session[session.tcp_protocol]?.smoothed_rtt_ms,
                                     ) || "—"}
                                   </td>
+                                  <td>{formatRTT(session.queue_delay_ms) || "—"}</td>
                                   <td>
                                     {session.probe
                                       ? `${session.probe.timeouts} / ${session.probe.samples}`
@@ -476,6 +495,12 @@ export function OverviewView({
                                       {session.tcp_protocol === "quic"
                                         ? (session.quic?.packets_lost ?? "—")
                                         : "—"}
+                                    </td>
+                                  )}
+                                  {!!tunnel.bond_paths && (
+                                    <td>
+                                      {formatBytes(session.bond_bytes_received)} /{" "}
+                                      {formatBytes(session.bond_bytes_sent)}
                                     </td>
                                   )}
                                   <td>

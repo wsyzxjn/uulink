@@ -95,14 +95,14 @@ func TestSameAccountExpansionReusesWaitingRoom(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tun.Stop()
-	set := newSessionSet(t.Context())
+	set := newSessionSet(t.Context(), false)
 	defer set.closeAll()
 	mint := newExpansionMinter(cfg, tun, pool, set, 1, guestShareOptions{}, tunnel.SecurityPolicy{})
 	n := newExpandNegotiator()
 	handle := serveExpandRequests(replySender(func(data []byte) error {
 		n.handle(data)
 		return nil
-	}), 1, mint)
+	}), 1, 1, mint)
 	sender := replySender(func(data []byte) error {
 		handle(data)
 		return nil

@@ -110,6 +110,7 @@ resolved network defaults explicit in the saved file.
 | `udp_idle_timeout_seconds` | 60 | 1–86400 |
 | `path_probe_interval_seconds` | 0 (off) | 1–3600 |
 | `enable_quic` | `null` (auto) | `true`, `false`, or `null` |
+| `bond_tcp` | `false` | Enable [TCP bonding](#native-tcp-bonding) on both QUIC endpoints |
 | `sctp_receive_buffer_bytes` | 4194304 | 1–67108864 |
 | `sctp_min_cwnd_bytes` | 131072 | 1–16777216 |
 | `sctp_cwnd_ca_step_bytes` | 32768 | 1–16777216 |
@@ -123,7 +124,7 @@ WebSocket handshake, initial gateway packet and namespace connection.
 `connect_timeout_seconds` and `half_close_timeout_seconds` apply to forwarded TCP
 connections. OS socket buffer sizes remain subject to the OS's own limits.
 
-Each TCP connection has a reliable, ordered WebRTC data channel. Pion blocks writes when the shared SCTP send queue is full.
+When using SCTP, each TCP connection has a reliable, ordered WebRTC data channel. Pion blocks writes when the shared SCTP send queue is full.
 `sctp_cwnd_ca_step_bytes` controls how far the local sender increases its window
 in congestion avoidance. For a download, change it on the endpoint sending the body.
 
@@ -194,7 +195,7 @@ ICE pair. `dtls_ready_ms` is the subsequent interval until DTLS connects, and
 
 To allow a target above 16 sessions, set `network.session_limit` on both ends,
 then choose a target with `sessions`/`-sessions`. Increasing the limit alone does
-not create more sessions. The default automatic target stays 4 (or the lower
+not create more sessions. The default automatic cap stays 4 (or the lower
 configured limit). Remote expansion requests cannot exceed the serving endpoint's
 target or the absolute resource guard of 64 sessions. Older peers keep their own
 limits and may return fewer sessions.
@@ -237,13 +238,44 @@ source. `udp_ingress_dropped` counts packets discarded locally when admission
 or queueing fails. Associations expire after the configured idle timeout in both
 directions.
 
-Automatic mappings prefer healthy sessions and avoid stalled or degraded paths:
-on QUIC sessions the scheduler tracks windowed packet loss, RTT inflation and
+### Relay pool behavior
+
+The controller starts expansion when the first session selects a relay. Both
+ends enforce their session limits. In automatic mode, the controller normally
+keeps one spare path while active. If only some requested sessions join, it
+retries the missing ones while demand lasts. It checks aggregate throughput
+after a complete expansion step and pauses growth on a plateau. More bulk
+flows or a higher aggregate rate can trigger another step. Each reconciliation
+can retire one expansion slot that has been empty for a minute. An idle pool
+can shrink to the original room.
+Pinned slots on either end set a floor. A numeric `-sessions` or manual mode
+keeps the fixed relay target. Direct sessions do not trigger expansion.
+
+Automatic mappings prefer healthy sessions and avoid stalled or degraded paths.
+On QUIC sessions the scheduler tracks windowed packet loss, RTT inflation and
 path probe timeouts, and in pools of 3 or more sessions flags extreme latency
-outliers relative to the pool median. On a tie, the sender picks the lowest
-effective delay (or estimated SCTP queueing delay). Persistently degraded
-expansion slots in auto-expanded relay pools are automatically evicted (with
-warmup, cooldown, and healthy-peer guards) and replaced with fresh allocations.
+outliers relative to the pool median. Every 250 ms the pool samples traffic
+and queue pressure. After a second of negligible ordinary traffic, the pool
+discards the old queue estimate. It clears the rate estimate when bonded
+traffic is also idle. Quiet connections lose scheduling weight. New
+reservations count immediately and ties favor lower effective delay.
+
+When at least two ordinary paths account for a majority of bulk senders
+and show sustained queueing, a shared send budget slows bulk TCP writes.
+UDP and the first 64 KiB of a TCP burst bypass this budget. After a
+second without shared pressure, the pool probes
+with 1.5% increases. If senders keep using at least 90% of the limit
+and the limit has passed the last congestion point by 5%, the step
+increases to 10%. Renewed shared pressure reverses a probe. Three
+consecutive samples of spare capacity release the limit. The budget
+also stops when fewer than two ordinary paths are sending bulk traffic.
+Bonded traffic contributes to the byte totals. Its shared QUIC connection
+does not supply independent queue measurements for the individual paths.
+
+The controller can replace a persistently degraded expansion slot when
+another path is healthy. It allows 30 seconds for a new session to warm up,
+waits longer before replacing a busy path and spaces replacements at least
+two minutes apart.
 `GET /api/tunnels` exposes each session's one-based `slot`, selected ICE packet
 counts, and the number of direct candidate pairs checked successfully or marked
 failed. The route reason identifies a server requirement, a local relay policy,
@@ -253,19 +285,60 @@ Set `network.path_probe_interval_seconds` to sample end-to-end delivery on a
 separate unordered channel with zero retransmissions. `session_stats[].probe`
 reports completed samples, two-second timeouts and the last successful RTT.
 The timeout fraction measures missed or late round trips in either direction,
-including local queues. One endpoint can enable sampling independently.
+including local queues. The scheduler uses up to 16 recent samples while the
+API keeps lifetime totals. One endpoint can enable sampling independently.
+
+The first room can fail without closing the other sessions. Both peers retain
+their listeners and the controller sends replacement requests over surviving
+control channels. Losing every path returns an automatically expanded tunnel to
+normal room recovery. An unpinned TCP open gets one retry on a different path
+within the original timeout, only before the target address has been sent.
+Established ordinary streams on a failed path close. Explicit `session_slot`
+mappings stay on their requested slot and reject new flows while it is missing.
+
+Two peers advertising UDP migration can move a live unpinned source after a
+failure or six consecutive degraded samples (about 1.5 seconds) with a
+healthy alternative.
+The receiving peer reuses the connected UDP socket for that flow ID and target
+until its idle timeout. Migration preserves the source port at the destination.
+Datagrams can be dropped during the switch and are never replayed.
+
+`GET /api/tunnels` reports `udp_migrations`, `bulk_send_limit_bytes_per_second`
+(absent while unrestricted) and per-session `queue_delay_ms` and `busy`.
+Queueing is estimated from QUIC RTT above minimum or SCTP pending bytes above
+the congestion window. These estimates alone cannot identify the physical
+bottleneck.
 
 ### QUIC and BBR transport builds
 
 Release binaries, Docker images, and local builds produced via
 `python3 build/quic/go.py build -o uulink ./cmd/uulink` include QUIC TCP and
-QUIC `DATAGRAM` (RFC 9221) UDP forwarding with BBR congestion control (plus BBR
-pacing for SCTP fallback and `-official` tunnels). On these builds,
-`network.enable_quic` defaults to enabled when omitted or `null`: when both
+QUIC `DATAGRAM` (RFC 9221) UDP forwarding. On these builds,
+`network.enable_quic` defaults to enabled when omitted or `null`. When both
 peers advertise support, each forwarded TCP connection uses one bidirectional
 QUIC stream and UDP flows use QUIC `DATAGRAM` frames on the selected ICE
 candidate pair, authenticated with the session's verified WebRTC certificates.
 Control signaling continues over its WebRTC DataChannel.
+
+The native QUIC transport selects the experimental BBRv3 controller in
+[quicquic-go v0.66.1](https://github.com/GridCastIO/quicquic-go/releases/tag/v0.66.1)
+for ordinary and bonded connections. The fork implements
+[BBR draft 07](https://datatracker.ietf.org/doc/html/draft-ietf-ccwg-bbr-07)
+and documents trade-offs in memory, latency and coexistence with Reno.
+Each peer controls its own outgoing traffic. For BBRv3 on downloads, upgrade
+the peer sending the data. Upgrade both ends to use BBRv3 in both directions.
+The WebRTC ICE transport and uulink bonding logic still carry the packets.
+A plain Go build uses stock Pion. On builds made with the QUIC helper,
+SCTP fallback and `-official` use the project's separate SCTP controller.
+It uses an idle path's first fresh RTT measurement to refresh the minimum
+and ignores low rate samples from its own RTT probes, including late SACKs.
+Before fast recovery, only newly acknowledged sequence numbers count
+toward the missing reports that trigger retransmission, following
+[RFC 9260 section 7.2.4](https://www.rfc-editor.org/rfc/rfc9260.html#section-7.2.4).
+An armed T3 timer alone leaves the [RACK reordering window](https://www.rfc-editor.org/rfc/rfc8985.html#section-6.2)
+intact. Both build types use Pion's [DTLS duplicate tracking](https://pkg.go.dev/github.com/pion/webrtc/v4#SettingEngine.SetDTLSReplayProtectionWindow)
+across 1,024 records to accommodate out-of-order arrivals.
+The [quicquic-go license](quicquic-go-LICENSE) ships with the build.
 
 Compatibility and overrides:
 
@@ -285,6 +358,40 @@ QUIC sessions, `session_stats[].quic` includes wire bytes, sent/lost packets,
 windowed loss rate, minimum and smoothed RTT, and whether QUIC datagrams were
 negotiated. Run the QUIC/BBR integration suite with
 `python3 build/quic/go.py test ./pkg/peer/...`.
+
+### Native TCP bonding
+
+On both uulink QUIC builds, merge the following settings and reconnect.
+
+```json
+{
+  "session_mode": "auto",
+  "sessions": 4,
+  "network": { "bond_tcp": true }
+}
+```
+
+The same option is available under advanced network settings on the dashboard.
+Both endpoints must agree in SDP. If the peer does not offer bonding, ordinary
+TCP forwarding continues. Plain Go builds reject the option for native tunnels,
+and `-official` always uses the single SCTP FILE channel. Setting
+`enable_quic: false` together with `bond_tcp: true` is invalid.
+
+An additional QUIC connection uses the available ICE paths directly, with
+a per-tunnel certificate checked against WebRTC DTLS on each link. It stripes
+bursts of packets across healthy paths. QUIC handles acknowledgements, ordering,
+retransmissions and half-close. Each unpinned TCP connection uses one stream
+on that shared connection. TCP listeners pinned to a slot use that slot's
+ordinary transport. All the links must terminate at the same running peer.
+
+In `GET /api/tunnels`, check `bond_paths` and `bonded_streams`. Each session
+reports `bond_bytes_sent` and `bond_bytes_received` separately from its own
+QUIC counters. A stream can survive losing a link when another link continues
+to deliver packets. Losing the aggregate connection or restarting an endpoint
+still breaks its streams. Bonding can increase throughput across independent
+links. Shared bottlenecks, large latency differences and packet reordering can
+reduce throughput. Compare both modes before enabling it for large transfers.
+See [pool verification](multisession.md) for tests and observed limitations.
 
 ### Single-stream bonding with Aggligator
 

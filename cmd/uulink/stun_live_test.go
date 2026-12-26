@@ -49,7 +49,7 @@ func TestLiveControlledSTUN(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tun.Stop()
-	set := newSessionSet(ctx)
+	set := newSessionSet(ctx, false)
 	defer set.closeAll()
 	code, err := api.GenerateSharePassCode()
 	if err != nil {

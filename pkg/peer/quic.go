@@ -14,10 +14,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/GridCastIO/quicquic-go"
 	"github.com/pion/datachannel"
 	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
 	"github.com/pion/webrtc/v4"
-	"github.com/quic-go/quic-go"
 	"github.com/wsyzxjn/uulink/pkg/settings"
 )
 
@@ -102,27 +102,39 @@ type quicSession struct {
 	earlyUDP    map[uint32]*earlyUDPQueue
 }
 
-func connectQUIC(ctx context.Context, dtls *webrtc.DTLSTransport, cert *tls.Certificate, dial bool, network settings.Network) (quicTCP, error) {
-	peerCert, err := x509.ParseCertificate(dtls.GetRemoteCertificate())
-	if err != nil {
-		return nil, err
-	}
-	roots := x509.NewCertPool()
-	roots.AddCert(peerCert)
-	secure := &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{quicMuxALPN, quicTCPALPN},
-		Certificates: []tls.Certificate{*cert},
-		RootCAs:      roots,
-		ClientCAs:    roots,
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-		ServerName:   quicServerName,
+func openBondEndpoint(dtls *webrtc.DTLSTransport, n int) (net.Conn, error) {
+	return dtls.ICETransport().OpenBondEndpoint(n, bondTag)
+}
+
+func connectQUIC(ctx context.Context, dtls *webrtc.DTLSTransport, cert *tls.Certificate, dial bool, network settings.Network, bond *bondPackets) (quicTCP, error) {
+	if bond != nil {
+		return openQUIC(ctx, bond, bond.remote, bond.peerCert, cert, dial, network, []string{"uulink-bond/1"})
 	}
 	endpoint, err := dtls.ICETransport().OpenQUICEndpoint(network.UDPBufferBytes)
 	if err != nil {
 		return nil, err
 	}
 	packets := icePackets{Conn: endpoint, remote: endpoint.RemoteAddr()}
+	return openQUIC(ctx, packets, packets.remote, dtls.GetRemoteCertificate(), cert, dial, network, []string{quicMuxALPN, quicTCPALPN})
+}
+
+func openQUIC(ctx context.Context, packets net.PacketConn, remote net.Addr, remoteCert []byte, cert *tls.Certificate, dial bool, network settings.Network, protocols []string) (quicTCP, error) {
+	peerCert, err := x509.ParseCertificate(remoteCert)
+	if err != nil {
+		_ = packets.Close()
+		return nil, err
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(peerCert)
+	secure := &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		NextProtos:   protocols,
+		Certificates: []tls.Certificate{*cert},
+		RootCAs:      roots,
+		ClientCAs:    roots,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ServerName:   quicServerName,
+	}
 	side := &quicSession{
 		transport: &quic.Transport{Conn: packets},
 		udpFlows:  make(map[uint32]*quicUDPChannel),
@@ -146,10 +158,14 @@ func connectQUIC(ctx context.Context, dtls *webrtc.DTLSTransport, cert *tls.Cert
 		MaxIncomingStreams:             4096,
 		InitialPacketSize:              1280,
 		DisablePathMTUDiscovery:        true,
-		EnableDatagrams:                true,
+		EnableDatagrams:                protocols[0] == quicMuxALPN,
+	}
+	if err := config.SetCongestionControlV1("bbrv3"); err != nil {
+		side.close()
+		return nil, err
 	}
 	if dial {
-		side.conn, err = side.transport.Dial(ctx, packets.remote, secure, config)
+		side.conn, err = side.transport.Dial(ctx, remote, secure, config)
 	} else {
 		var listener *quic.Listener
 		listener, err = side.transport.Listen(secure, config)
@@ -181,6 +197,7 @@ func (s *quicSession) stats() QUICStats {
 	stats := s.conn.ConnectionStats()
 	lossRate := s.loss.sample(time.Now(), stats.PacketsSent, stats.PacketsLost)
 	return QUICStats{
+		BytesLost:     stats.BytesLost,
 		BytesSent:     stats.BytesSent,
 		BytesReceived: stats.BytesReceived,
 		PacketsSent:   stats.PacketsSent,

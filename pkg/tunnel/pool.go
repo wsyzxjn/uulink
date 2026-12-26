@@ -22,12 +22,16 @@ type datagramPeer interface {
 }
 
 type session struct {
-	id     string
-	slot   int
-	peer   TCPPeer
-	ctx    context.Context
-	cancel context.CancelFunc
-	active atomic.Int64
+	id         string
+	slot       int
+	peer       TCPPeer
+	ctx        context.Context
+	cancel     context.CancelFunc
+	active     atomic.Int64
+	udpCtx     context.Context
+	moveUDP    context.CancelFunc
+	badSamples int
+	usage      pathUsage // guarded by the pool mutex
 }
 
 type SessionInfo struct {
@@ -35,6 +39,10 @@ type SessionInfo struct {
 	Slot          int
 	ActiveStreams int64
 	Peer          TCPPeer
+	Context       context.Context
+	QueueDelay    time.Duration
+	Busy          bool
+	RateBps       uint64
 }
 
 func (p *SessionPool) Sessions() []SessionInfo {
@@ -42,7 +50,10 @@ func (p *SessionPool) Sessions() []SessionInfo {
 	defer p.mu.Unlock()
 	result := make([]SessionInfo, 0, len(p.sessions))
 	for _, entry := range p.sessions {
-		result = append(result, SessionInfo{ID: entry.id, Slot: entry.slot, ActiveStreams: entry.active.Load(), Peer: entry.peer})
+		result = append(result, SessionInfo{
+			ID: entry.id, Slot: entry.slot, ActiveStreams: entry.active.Load(),
+			Peer: entry.peer, Context: entry.ctx, QueueDelay: entry.usage.queue, Busy: entry.usage.busy, RateBps: entry.usage.rateBps,
+		})
 	}
 	return result
 }
@@ -54,6 +65,7 @@ type SessionPool struct {
 	target   int
 	expand   func(int) error
 	mode     string
+	budget   sendBudget
 }
 
 func NewSessionPool(target int, expand func(int) error) *SessionPool {
@@ -68,6 +80,8 @@ type SessionHealth struct {
 	Stalled       bool
 	Outlier       bool
 	Degraded      bool
+	QueueDelay    time.Duration
+	Busy          bool
 }
 
 const (
@@ -97,6 +111,8 @@ func (p *SessionPool) evaluateLocked() []SessionHealth {
 			Delay:         delay,
 			Stalled:       stalled,
 			Degraded:      stalled,
+			QueueDelay:    s.usage.queue,
+			Busy:          s.usage.busy,
 		}
 		if !stalled && delay > 0 {
 			delays = append(delays, delay)
@@ -124,12 +140,22 @@ func (p *SessionPool) SessionHealth() []SessionHealth {
 }
 
 func (p *SessionPool) acquireSlot(slot int) *session {
+	return p.acquire(slot, nil, false)
+}
+
+func (s *session) reserve() {
+	previous := s.active.Add(1) - 1
+	s.usage.quiet = min(previous, s.usage.quiet)
+	s.usage.idleTicks = 0
+}
+
+func (p *SessionPool) acquire(slot int, skip *session, roaming bool) *session {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if slot != 0 {
 		for _, s := range p.sessions {
-			if s.slot == slot {
-				s.active.Add(1)
+			if s.slot == slot && s != skip {
+				s.reserve()
 				return s
 			}
 		}
@@ -141,15 +167,19 @@ func (p *SessionPool) acquireSlot(slot int) *session {
 	var bestDegraded bool
 	var bestLoad int64
 	for i, s := range p.sessions {
+		if s == skip || roaming && !canRoam(s) {
+			continue
+		}
 		h := health[i]
+		load := s.usage.load(h.ActiveStreams)
 		if best == nil || (bestDegraded && !h.Degraded) ||
-			(h.Degraded == bestDegraded && (h.ActiveStreams < bestLoad || h.ActiveStreams == bestLoad && h.Delay > 0 && bestDelay > 0 && h.Delay < bestDelay)) {
+			(h.Degraded == bestDegraded && (load < bestLoad || load == bestLoad && h.Delay > 0 && bestDelay > 0 && h.Delay < bestDelay)) {
 			best = s
-			bestDelay, bestDegraded, bestLoad = h.Delay, h.Degraded, h.ActiveStreams
+			bestDelay, bestDegraded, bestLoad = h.Delay, h.Degraded, load
 		}
 	}
 	if best != nil {
-		best.active.Add(1)
+		best.reserve()
 	}
 	return best
 }
@@ -167,15 +197,29 @@ func (p *SessionPool) add(s *session) {
 }
 
 func (p *SessionPool) RemoveSession(id string) {
+	p.remove(id, false)
+}
+
+// RemoveIdleSession checks activity and withdraws the path in the same
+// critical section used for assigning new local flows.
+func (p *SessionPool) RemoveIdleSession(id string) bool {
+	return p.remove(id, true)
+}
+
+func (p *SessionPool) remove(id string, idleOnly bool) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for i, s := range p.sessions {
 		if s.id == id {
+			if idleOnly && s.active.Load() != 0 {
+				return false
+			}
 			p.sessions = slices.Delete(p.sessions, i, i+1)
 			s.cancel()
-			return
+			return true
 		}
 	}
+	return false
 }
 
 func (p *SessionPool) SessionCount() int {

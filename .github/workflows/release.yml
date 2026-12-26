@@ -46,7 +46,9 @@ jobs:
         run: go test -race -tags "integration experiments" -count=1 ./...
 
       - name: QUIC and BBR integration test
-        run: python3 build/quic/go.py test -race -count=1 ./pkg/peer/...
+        run: |
+          python3 build/quic/go.py test -race -count=1 ./pkg/peer/...
+          python3 build/quic/go.py test -race -count=1 -run '^Test(UULinkBBR|RACK_|ProcessSelectiveAck)' github.com/pion/sctp
 
       - name: Build (experiments tag)
         run: go build -tags experiments ./cmd/uulink

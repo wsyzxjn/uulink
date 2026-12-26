@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wsyzxjn/uulink/pkg/settings"
 	"github.com/wsyzxjn/uulink/pkg/tunnel"
 )
 
@@ -124,7 +125,7 @@ func TestNegotiatorDropsDuplicateOffers(t *testing.T) {
 func TestServeExpandRequestsMintsOnlyOnce(t *testing.T) {
 	calls := 0
 	sender := &fakeSender{}
-	handler := serveExpandRequests(sender, 3, func(extra int) ([]expandShare, error) {
+	handler := serveExpandRequests(sender, 3, 1, func(extra int) ([]expandShare, error) {
 		calls++
 		return []expandShare{{ID: "1", Code: "A"}}, nil
 	})
@@ -141,7 +142,7 @@ func TestServeExpandRequestsMintsOnlyOnce(t *testing.T) {
 }
 
 func TestServeExpandRequestsIgnoresNonRequests(t *testing.T) {
-	handler := serveExpandRequests(&fakeSender{}, 3, func(extra int) ([]expandShare, error) {
+	handler := serveExpandRequests(&fakeSender{}, 3, 1, func(extra int) ([]expandShare, error) {
 		t.Fatal("mint must not run for an unrelated payload")
 		return nil, nil
 	})
@@ -151,7 +152,7 @@ func TestServeExpandRequestsIgnoresNonRequests(t *testing.T) {
 
 func TestServeExpandRequestsClampsToLocalTarget(t *testing.T) {
 	var got int
-	handler := serveExpandRequests(&fakeSender{}, 2, func(extra int) ([]expandShare, error) {
+	handler := serveExpandRequests(&fakeSender{}, 2, 1, func(extra int) ([]expandShare, error) {
 		got = extra
 		return []expandShare{{ID: "1", Code: "A"}}, nil
 	})
@@ -163,7 +164,7 @@ func TestServeExpandRequestsClampsToLocalTarget(t *testing.T) {
 
 func TestServeExpandRequestsReportsSingleSessionConfig(t *testing.T) {
 	sender := &fakeSender{}
-	handler := serveExpandRequests(sender, 0, func(extra int) ([]expandShare, error) {
+	handler := serveExpandRequests(sender, 0, 1, func(extra int) ([]expandShare, error) {
 		t.Fatal("a single-session endpoint must not mint rooms")
 		return nil, nil
 	})
@@ -194,7 +195,7 @@ func TestExpansionOfferValidation(t *testing.T) {
 func TestExpansionTotalSessionLimit(t *testing.T) {
 	for _, tt := range []struct{ allowed, want int }{{15, 15}, {23, 23}, {100, maxExpandSessions}} {
 		var got int
-		handler := serveExpandRequests(&fakeSender{}, tt.allowed, func(extra int) ([]expandShare, error) {
+		handler := serveExpandRequests(&fakeSender{}, tt.allowed, 1, func(extra int) ([]expandShare, error) {
 			got = extra
 			return []expandShare{{ID: "1", Code: "A"}}, nil
 		})
@@ -281,5 +282,40 @@ func TestPoolHealthTrackerEviction(t *testing.T) {
 	}, evictable)
 	if v == nil || v.ID != "exp-1" {
 		t.Fatalf("expected busy degraded slot to be evicted at 12th tick, got %+v", v)
+	}
+}
+
+type repairPeer struct {
+	measuredPeer
+	controlSender
+	ready chan struct{}
+}
+
+func (p *repairPeer) ControlReady() <-chan struct{} { return p.ready }
+
+func TestExpansionRepairRotatesControlAndRespectsRemotePolicy(t *testing.T) {
+	n := newExpandNegotiator()
+	pool := tunnel.NewSessionPool(4, nil)
+	tun, err := tunnel.NewTunnelWithSettings(nil, pool, settings.Defaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tun.Stop()
+	ready := make(chan struct{})
+	close(ready)
+	for _, id := range []string{"primary", "secondary"} {
+		tun.AddSession(id, &repairPeer{controlSender: replySender(func([]byte) error { return errors.New("closed channel") }), ready: ready})
+	}
+	deliver := replySender(func(raw []byte) error { n.handle(raw); return nil })
+	handler := serveExpandRequests(deliver, 3, 2, func(i int) ([]expandShare, error) { return []expandShare{{ID: "replacement", Code: "code"}}, nil })
+	tun.AddSession("third", &repairPeer{controlSender: replySender(func(raw []byte) error { handler(raw); return nil }), ready: ready})
+	for range 2 {
+		if _, err := n.requestFromPool(t.Context(), pool, 1); err == nil {
+			t.Fatal("expected a failed control send")
+		}
+	}
+	got, err := n.requestFromPool(t.Context(), pool, 1)
+	if err != nil || len(got) != 1 || n.limit != 4 || n.minimum != 2 || pool.SessionCount() != 3 {
+		t.Fatalf("repair=%v min=%d cap=%d err=%v", got, n.minimum, n.limit, err)
 	}
 }

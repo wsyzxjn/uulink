@@ -1,0 +1,167 @@
+package sctp
+
+import (
+	"testing"
+	"time"
+)
+
+// The SCTP association can enforce a larger floor than BBR's probe window.
+// Keep it backlogged and ACK the last probe flight after the mode changes.
+func TestUULinkBBRProbeSamples(t *testing.T) {
+	const mtu, payload = uint32(1200), uint32(1152)
+	const initial = 100e6 / 8
+	for _, batch := range []int{2, 8} {
+		for _, ms := range []int{40, 80, 160, 250} {
+			rtt := time.Duration(ms) * time.Millisecond
+			for age := uint64(0); age <= sctpBBRBwWindowRounds; age++ {
+				a := &Association{minCwnd: 128 << 10}
+				now := time.Now()
+				b := &a.bbr
+				b.ensureInit(mtu)
+				b.minRTT, b.minRTTStamp, b.filledPipe = rtt, now, true
+				b.roundCount = sctpBBRBwWindowRounds
+				b.maxBw.reset(initial, b.roundCount-age)
+				b.enterProbeBW(now)
+				b.cwnd = b.targetCwnd(sctpBBRCwndGain, mtu, float64(ms))
+				b.enterProbeRTT(mtu)
+				a.setCWND(b.cwnd)
+				var ack, sent uint32
+				fill := func() {
+					for (sent-ack+1)*payload <= a.CWND() {
+						b.onChunkSent(sent, int(payload), (sent-ack)*payload, now, a.CWND(), mtu, float64(ms))
+						sent++
+					}
+				}
+				fill()
+				for round := 0; round < 12 && ack < sent; round++ {
+					now = now.Add(rtt)
+					end := sent
+					for ack < end {
+						for j := 0; j < batch && ack < end; j++ {
+							b.onChunkAcked(ack, int(payload), 1, now.Add(-rtt), now, (sent-ack)*payload, mtu)
+							ack++
+						}
+						b.onSackFinished(now, (sent-ack)*payload, a.CWND(), mtu, float64(ms), a.setCWND)
+						if b.mode == sctpBBRProbeRTT {
+							fill()
+						}
+					}
+				}
+				if b.mode != sctpBBRProbeBW || b.maxBw.get() != initial {
+					t.Errorf("probe batch %d RTT %v age %d: mode %d, estimate %.0f", batch, rtt, age, b.mode, b.maxBw.get())
+				}
+			}
+		}
+	}
+}
+
+func TestUULinkBBRIdleRestart(t *testing.T) {
+	const mtu = 1200
+	const rtt = 160 * time.Millisecond
+	for _, inflight := range []uint32{0, 512 << 10} {
+		a := &Association{minCwnd: 128 << 10}
+		b := &a.bbr
+		b.ensureInit(mtu)
+		start := time.Now()
+		b.minRTT, b.minRTTStamp, b.totalDeliveredTime = rtt, start, start
+		b.filledPipe = true
+		b.maxBw.reset(50e6/8, 0)
+		b.enterProbeBW(start)
+		b.cwnd = b.targetCwnd(sctpBBRCwndGain, mtu, 160)
+		a.setCWND(b.cwnd)
+		sent := start.Add(sctpBBRMinRTTExpiry + time.Second)
+		now := sent.Add(rtt)
+		b.onChunkSent(1, mtu, inflight, sent, a.CWND(), mtu, 160)
+		b.onChunkAcked(1, mtu, 1, sent, now, inflight+mtu, mtu)
+		b.onSackFinished(now, inflight, a.CWND(), mtu, 160, a.setCWND)
+		if (b.mode == sctpBBRProbeRTT) != (inflight != 0) || b.minRTTStamp != now {
+			t.Errorf("inflight %d: mode %d stamp %v", inflight, b.mode, b.minRTTStamp)
+		}
+	}
+}
+
+func TestUULinkBBRLossWindow(t *testing.T) {
+	const mtu = 1200
+	const rtt = 160 * time.Millisecond
+	a := &Association{minCwnd: 128 << 10}
+	b := &a.bbr
+	b.ensureInit(mtu)
+	start := time.Now()
+	b.minRTT, b.minRTTStamp, b.filledPipe = rtt, start, true
+	b.maxBw.reset(100e6/8, 0)
+	b.enterProbeBW(start)
+	b.cwnd = b.targetCwnd(sctpBBRCwndGain, mtu, 160)
+	a.setCWND(b.cwnd)
+	b.roundAckedPkts = 79
+	for i := range uint32(20) {
+		b.onLoss(i, mtu, 160, a.setCWND)
+	}
+	for i := range uint32(2) {
+		b.onChunkSent(100+i, mtu, b.targetBDP(160), start, a.CWND(), mtu, 160)
+	}
+	now := start.Add(rtt)
+	b.onChunkAcked(100, mtu, 1, start, now, a.CWND(), mtu)
+	b.onSackFinished(now, b.targetBDP(160), a.CWND(), mtu, 160, a.setCWND)
+	if cap := b.targetCwnd(1.25, mtu, 160); a.CWND() > cap {
+		t.Errorf("loss window %d exceeds cap %d", a.CWND(), cap)
+	}
+	prev := a.CWND()
+	b.onChunkAcked(101, mtu, 1, start, now, prev, mtu)
+	b.onSackFinished(now, b.targetBDP(160), prev, mtu, 160, a.setCWND)
+	if a.CWND() <= prev || a.CWND() > prev+mtu {
+		t.Errorf("one ACK changed window from %d to %d", prev, a.CWND())
+	}
+}
+
+func TestUULinkBBRRepeatGapReport(t *testing.T) {
+	a := newRackTestAssoc(t)
+	a.lock.Lock()
+	defer a.lock.Unlock()
+	// One packet jumped ahead. Reports of that same packet carry no new evidence of a loss.
+	first := a.cumulativeTSNAckPoint + 1
+	for i := range uint32(4) {
+		a.inflightQueue.pushNoCheck(mkChunk(first+i, time.Now()))
+	}
+	a.myNextTSN = first + 4
+	missing, _ := a.inflightQueue.get(first)
+	report := func(end uint16) {
+		t.Helper()
+		sack := &chunkSelectiveAck{cumulativeTSNAck: a.cumulativeTSNAckPoint, gapAckBlocks: []gapAckBlock{{start: 2, end: end}}}
+		_, highest, _, _, _, err := a.processSelectiveAck(sack)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.processFastRetransmission(sack.cumulativeTSNAck, sack.gapAckBlocks, highest, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 3 {
+		report(2)
+	}
+	if missing.missIndicator != 1 || a.willRetransmitFast {
+		t.Fatalf("one new TSN gave %d missing reports, fast=%v", missing.missIndicator, a.willRetransmitFast)
+	}
+	report(3)
+	report(4)
+	if missing.missIndicator != 3 || !a.willRetransmitFast {
+		t.Fatal("failed to retransmit after three new TSNs")
+	}
+}
+
+func TestUULinkBBRReorderingAndT3(t *testing.T) {
+	a := newRackTestAssoc(t)
+	a.lock.Lock()
+	defer a.lock.Unlock()
+	a.rack.rackMinRTTWnd.Push(time.Now(), 80*time.Millisecond)
+	// Drive timer states directly without scheduling wall-clock callbacks.
+	a.t3RTX = &rtxTimer{state: rtxTimerStarted}
+	a.onRackAfterSACK(false, time.Time{}, 0, &chunkSelectiveAck{})
+	if a.rackReoWnd != 20*time.Millisecond {
+		t.Fatalf("armed T3 erased reordering allowance: %v", a.rackReoWnd)
+	}
+	a.t3RTX.nRtos++
+	a.onRackAfterSACK(false, time.Time{}, 0, &chunkSelectiveAck{})
+	if a.rackReoWnd != 0 {
+		t.Fatal("T3 recovery retained the reordering allowance")
+	}
+}

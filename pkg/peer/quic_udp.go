@@ -14,8 +14,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/GridCastIO/quicquic-go"
 	"github.com/pion/datachannel"
-	"github.com/quic-go/quic-go"
 )
 
 const (

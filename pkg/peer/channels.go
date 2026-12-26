@@ -98,7 +98,12 @@ func (p *Peer) attachControl(dc *webrtc.DataChannel) {
 			remote := pc.RemoteDescription()
 			if supportsQUIC(remote) {
 				ctx, cancel := context.WithTimeout(context.Background(), time.Duration(p.network.TransportTimeoutSeconds)*time.Second)
-				transport, err = connectQUIC(ctx, dc.Transport().Transport(), cert, remote.Type == webrtc.SDPTypeAnswer, p.network)
+				transport, err = connectQUIC(ctx, dc.Transport().Transport(), cert, remote.Type == webrtc.SDPTypeAnswer, p.network, nil)
+				if err == nil && p.bond != nil && hasAttribute(remote, bondAttribute) {
+					if bondErr := p.joinBond(ctx, dc.Transport().Transport(), remote.Type == webrtc.SDPTypeAnswer); bondErr != nil {
+						logging.Warnf("[pool] QUIC bonding unavailable: %v", bondErr)
+					}
+				}
 				cancel()
 				if err != nil {
 					logging.Errorf("[peer] negotiated QUIC handshake failed: %v", err)
@@ -119,6 +124,7 @@ func (p *Peer) attachControl(dc *webrtc.DataChannel) {
 		default:
 		}
 		p.quic = transport
+		p.roaming = hasAttribute(pc.RemoteDescription(), roamingAttribute)
 		start, selected, secured, opened := p.transportStarted, p.iceSelected, p.dtlsConnected, time.Now()
 		close(p.controlReady)
 		p.mu.Unlock()

@@ -11,6 +11,7 @@ import (
 	"github.com/wsyzxjn/uulink/pkg/api"
 	"github.com/wsyzxjn/uulink/pkg/logging"
 	"github.com/wsyzxjn/uulink/pkg/peer"
+	"github.com/wsyzxjn/uulink/pkg/tunnel"
 )
 
 var sessionGeneration atomic.Uint64
@@ -243,6 +244,12 @@ func monitorSession(set *sessionSet, rt *sessionRuntime) {
 			case <-rt.done:
 				return
 			case <-rt.sig.Done():
+				rt.mu.Lock()
+				closing := rt.closed
+				rt.mu.Unlock()
+				if closing {
+					return
+				}
 				logging.Warnf("[recovery] %s signaling lost", rt.id)
 				rt.close()
 				set.remove(rt.id)
@@ -309,6 +316,28 @@ func monitorPrimary(ctx context.Context, p *peer.Peer, failures chan<- error) {
 			}
 		}
 	}()
+}
+
+// Once the listeners are live the first room is just one path. Its loss must
+// not close the other peer connections or restart the published listeners.
+// The outer retry loop reopens the original room only when no path remains.
+func survivePrimaryLoss(ctx context.Context, pool *tunnel.SessionPool, closePrimary func(), cause error) error {
+	pool.RemoveSession("primary")
+	closePrimary()
+	if remaining := pool.SessionCount(); remaining > 0 {
+		logging.Warnf("[pool] primary lost (%v), continuing on %d remaining session(s)", cause, remaining)
+	}
+	for {
+		live := pool.Sessions()
+		if len(live) == 0 {
+			return cause
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-live[0].Context.Done():
+		}
+	}
 }
 
 // reconcileLoop serializes repairs and backs off failed attempts. A healthy

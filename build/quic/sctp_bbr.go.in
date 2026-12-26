@@ -6,6 +6,13 @@ import (
 	"time"
 )
 
+// T3 restarts at zero timeouts whenever the cumulative ACK advances.
+func (t *rtxTimer) inBackoff() bool {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	return t.state == rtxTimerStarted && t.nRtos > 0
+}
+
 type sctpBBRMode int
 
 const (
@@ -144,6 +151,7 @@ type sctpBBR struct {
 	// MinRTT / ProbeRTT.
 	minRTT           time.Duration
 	minRTTStamp      time.Time
+	idleRestart      bool
 	probeRTTDoneTime time.Time
 	probeRTTRoundHit bool
 	priorCwnd        uint32
@@ -250,11 +258,20 @@ func (b *sctpBBR) onChunkSent(tsn uint32, size int, priorInflight uint32, now ti
 		b.hasSent = true
 	}
 	if priorInflight == 0 {
+		// An idle path already drained. The next fresh RTT can renew
+		// the minimum without interrupting a new transfer.
+		b.idleRestart = b.mode == sctpBBRProbeBW && !b.totalDeliveredTime.IsZero() &&
+			now.Sub(b.totalDeliveredTime) >= b.effectiveRTT(srttMs)
+		if b.idleRestart {
+			b.pacingGain = 1
+			b.publishPacingRate(srttMs)
+		}
 		b.firstSentTime = now
 		b.totalDeliveredTime = now
 	}
 	effCwnd := max(curCwnd, b.cwnd)
-	if priorInflight+uint32(size) < effCwnd/2 {
+	// Mark probe chunks at send time since they may be SACKed after exit.
+	if b.mode == sctpBBRProbeRTT || priorInflight+uint32(size) < effCwnd/2 {
 		b.hasAppLimited = true
 		b.appLimitedUntil = b.largestSent
 	}
@@ -315,7 +332,7 @@ func (b *sctpBBR) onChunkAcked(tsn uint32, size int, nSent uint32, sendTime, now
 		}
 		if interval >= minInterval && delivered > 0 {
 			sample := float64(delivered) / interval.Seconds()
-			if !info.appLimited {
+			if !info.appLimited && b.mode != sctpBBRProbeRTT {
 				b.maxBw.update(sample, b.roundCount)
 			} else if delivered >= uint64(4*mtu) && sample > b.maxBw.get() {
 				b.maxBw.update(sample, b.roundCount)
@@ -361,6 +378,7 @@ func (b *sctpBBR) onTimeout(mtu uint32, srttMs float64, setCWND func(uint32)) {
 	b.ensureInit(mtu)
 	b.cwnd = b.minCwnd(mtu)
 	b.filledPipe = false
+	b.idleRestart = false
 	b.fullBw = 0
 	b.fullBwCount = 0
 	b.mode = sctpBBRStartup
@@ -398,11 +416,13 @@ func (b *sctpBBR) onSackFinished(now time.Time, inflightBytes, actualCwnd, mtu u
 			b.minRTT = latestRTT
 			b.minRTTStamp = now
 		}
-		if b.mode != sctpBBRProbeRTT && rttExpired && b.filledPipe {
+		if b.mode != sctpBBRProbeRTT && rttExpired && b.filledPipe && !b.idleRestart {
 			b.enterProbeRTT(mtu)
 		}
+		b.idleRestart = false
 	}
 
+	var lossCap uint32
 	if roundStart {
 		totalRoundPkts := b.roundAckedPkts + b.roundLostPkts
 		if b.roundLostPkts >= sctpBBRSevereLossMin && totalRoundPkts > 0 &&
@@ -410,7 +430,7 @@ func (b *sctpBBR) onSackFinished(now time.Time, inflightBytes, actualCwnd, mtu u
 			if cur := b.maxBw.get(); cur > 0 {
 				b.maxBw.reset(cur*0.85, b.roundCount)
 			}
-			b.cwnd = min(b.cwnd, b.targetCwnd(1.25, mtu, srttMs))
+			lossCap = b.targetCwnd(1.25, mtu, srttMs)
 		}
 		b.roundAckedPkts = 0
 		b.roundLostPkts = 0
@@ -472,6 +492,9 @@ func (b *sctpBBR) onSackFinished(now time.Time, inflightBytes, actualCwnd, mtu u
 	}
 
 	b.updateCwnd(ackedBytes, mtu, srttMs)
+	if lossCap > 0 {
+		b.cwnd = min(b.cwnd, lossCap)
+	}
 	setCWND(b.cwnd)
 	b.publishPacingRate(srttMs)
 }
@@ -535,10 +558,8 @@ func (b *sctpBBR) updateCwnd(ackedBytes uint64, mtu uint32, srttMs float64) {
 	}
 	target := b.targetCwnd(b.cwndGain, mtu, srttMs)
 	if b.filledPipe {
+		// Grow back from a loss cut only as newly delivered bytes are ACKed.
 		b.cwnd = min(b.cwnd+acked, target)
-		if b.cwnd < target && target-b.cwnd > 4*mtu {
-			b.cwnd = target
-		}
 	} else if b.cwnd < target || b.totalDelivered < uint64(sctpBBRInitialCwndPkts*mtu) {
 		b.cwnd = min(sctpBBRMaxCwndBytes, b.cwnd+acked)
 	}

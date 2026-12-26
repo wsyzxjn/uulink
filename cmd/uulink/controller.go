@@ -33,7 +33,7 @@ type controllerOptions struct {
 	capability        string
 	transportMode     peer.TransportMode
 	mixKCP            bool
-	targetSessions    int
+	sessions          sessionPolicy
 	// rules are the local listeners; the caller has validated them.
 	rules []tunnel.Rule
 	// lanDiscovery announces the first forwarded port as a Minecraft LAN
@@ -222,7 +222,10 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 	if options.official {
 		official = peer.NewOfficialChannels(transportTimeout)
 	}
+	expandSet := newSessionSet(ctx, cfg.Network.BondTCP && official == nil)
+	defer expandSet.closeAll()
 	p, err := peer.NewController(&peer.Config{
+		Bond:          expandSet.bond,
 		Official:      official,
 		Capability:    capability,
 		VersionName:   cfg.Identity().VersionName,
@@ -245,25 +248,29 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 	// the served side for additional rooms in band and joins them here. The
 	// negotiator has to be in place before the peer reports its mode.
 	negotiator := newExpandNegotiator()
-	expandSet := newSessionSet(ctx)
-	defer expandSet.closeAll()
 	recoveryConfig := *cfg
 	var pool *tunnel.SessionPool
-	pool = tunnel.NewSessionPool(options.targetSessions,
-		func(target int) error {
-			return maintainControllerPool(client, &recoveryConfig, negotiator, p, tun, pool, expandSet, target, options.transportMode, options.p2pTimeout, secPolicy)
+	pool = tunnel.NewSessionPool(options.sessions.target,
+		func(_ int) error {
+			return maintainControllerPool(client, &recoveryConfig, negotiator, tun, pool, expandSet, options.sessions, options.transportMode, options.p2pTimeout, secPolicy)
 		})
 	tun, err = tunnel.NewTunnelWithSettings(rules, pool, cfg.Network)
 	if err != nil {
 		return err
 	}
 	tun.SetSecurityPolicy(secPolicy)
+	if expandSet.bond != nil {
+		tun.UseBond(expandSet.bond)
+	}
 	defer attachTelemetry(ctx, p, pool, tun)()
 	tun.AddSession("primary", p)
 	if official != nil {
 		official.OnFrame(tun.UseOfficialMapping(official.SendFrame, true))
 	} else {
-		p.OnControlMessage(func(data []byte) { negotiator.handle(data) })
+		expandSet.bindControl = func(path *peer.Peer) {
+			path.OnControlMessage(func(data []byte) { negotiator.handle(data) })
+		}
+		expandSet.bindControl(p)
 	}
 	p.OnModeChange(pool.OnModeDetected)
 	runErr := make(chan error, 1)
@@ -396,10 +403,13 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 	select {
 	case <-ctx.Done():
 		logging.Infof("interrupted, shutting down")
+		return nil
 	case <-sig.Done():
-		return errSignalingClosed
-	case err := <-runErr:
-		return err
+		err = errSignalingClosed
+	case err = <-runErr:
 	}
-	return nil
+	return survivePrimaryLoss(ctx, pool, func() {
+		_ = p.Close()
+		_ = sig.Close()
+	}, err)
 }
