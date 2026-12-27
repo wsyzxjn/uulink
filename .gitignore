@@ -50,10 +50,6 @@ Thumbs.db
 
 # Build
 /dist/
-/web/dist/
-/web/node_modules/
-/web/coverage/
-/web/*.tsbuildinfo
 *.zip
 *.tar.gz
 

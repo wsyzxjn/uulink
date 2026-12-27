@@ -8,9 +8,9 @@ not contain login credentials and should be merged with your existing file.
 ## Control API
 
 The optional `api` object enables an HTTP control API for managing logins,
-devices, tunnels, mappings, configuration, and live session telemetry from a
-standalone web dashboard (`uulink-web.tar.gz` or `web/`). It is disabled by
-default.
+devices, tunnels, mappings, configuration, and live session telemetry from the
+[MyGo clients](../README.md#mygo-desktop-and-browser-clients). The CLI leaves
+the API disabled by default.
 
 | Field | Default | Purpose |
 | --- | --- | --- |

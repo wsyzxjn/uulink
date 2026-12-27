@@ -30,7 +30,6 @@ share.json
 doc/
 workspace/
 dist/
-web/
 tools/perf/
 cmd/tmpcontrolid/
 trial-*.json
