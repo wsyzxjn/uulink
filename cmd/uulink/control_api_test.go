@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wsyzxjn/uulink/internal/control"
 	"github.com/wsyzxjn/uulink/pkg/auth"
 	"github.com/wsyzxjn/uulink/pkg/logging"
 	"github.com/wsyzxjn/uulink/pkg/settings"
@@ -191,12 +192,15 @@ func TestTunnelRequestMappingSelection(t *testing.T) {
 		{`,"official":true,"use_config_mappings":false,"mappings":[]`, 0},
 		{`,"official":true,"mappings":[{"local_port":12222,"remote_port":22}]`, 1},
 	} {
-		body := `{"kind":"connect","device_id":"test-target"` + test.options + `}`
+		body := `{"kind":"connect","device_id":"test-target","allowed_ports":"8080,8443"` + test.options + `}`
 		response := httptest.NewRecorder()
 		server.handleTunnels(response, httptest.NewRequest(http.MethodPost, "/api/tunnels", strings.NewReader(body)))
 		var started managedTunnel
 		if response.Code != http.StatusCreated || json.Unmarshal(response.Body.Bytes(), &started) != nil || len(started.Rules) != test.rules {
 			t.Fatalf("tunnel request %s: status=%d rules=%d, want %d", body, response.Code, len(started.Rules), test.rules)
+		}
+		if started.AllowedPorts != "8080,8443" {
+			t.Fatalf("missing tunnel port override: %q", started.AllowedPorts)
 		}
 	}
 }
@@ -255,7 +259,7 @@ func TestDashboardConfigUsesLocalLimitsAndSparseUpdates(t *testing.T) {
 		saved.Hostname != "updated" || len(saved.Mappings) != 1 || saved.Mappings[0].SessionSlot != 2 {
 		t.Fatal("sparse updates or rejected settings overwrote the saved configuration")
 	}
-	_, err = s.startTunnel(startTunnelRequest{
+	_, err = s.startTunnel(control.StartTunnelRequest{
 		Kind: "connect", DeviceID: "target",
 		Mappings: []auth.PortMapping{{LocalPort: 8080, RemotePort: 80, SessionSlot: 3}},
 	})

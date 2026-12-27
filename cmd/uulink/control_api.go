@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/wsyzxjn/uulink/internal/control"
 	"github.com/wsyzxjn/uulink/pkg/api"
 	"github.com/wsyzxjn/uulink/pkg/auth"
 	"github.com/wsyzxjn/uulink/pkg/logging"
@@ -47,6 +48,7 @@ type managedTunnel struct {
 	Sessions     int           `json:"sessions"`
 	Rules        []tunnel.Rule `json:"rules"`
 	AllowLAN     bool          `json:"allow_lan"`
+	AllowedPorts string        `json:"allowed_ports,omitempty"`
 	LanDiscovery bool          `json:"lan_discovery"`
 	LanMotd      string        `json:"lan_motd,omitempty"`
 	PublishURL   string        `json:"publish_url,omitempty"`
@@ -56,9 +58,9 @@ type managedTunnel struct {
 
 	tunnelTelemetrySnapshot
 
-	cancel    context.CancelFunc   `json:"-"`
-	telemetry *tunnelTelemetrySink `json:"-"`
-	request   startTunnelRequest   `json:"-"`
+	cancel    context.CancelFunc         `json:"-"`
+	telemetry *tunnelTelemetrySink       `json:"-"`
+	request   control.StartTunnelRequest `json:"-"`
 }
 
 func (t *managedTunnel) active() bool {
@@ -78,6 +80,7 @@ type qrLoginState struct {
 }
 
 type dashboardServer struct {
+	address    string
 	configPath string
 	token      string
 	startedAt  time.Time
@@ -132,6 +135,7 @@ func startControlAPIIfEnabled(configPath string, cfg *auth.Config) (*dashboardSe
 	}
 
 	srv := &dashboardServer{
+		address:    ln.Addr().String(),
 		configPath: configPath,
 		token:      token,
 		startedAt:  time.Now(),
@@ -718,18 +722,9 @@ func (s *dashboardServer) handleDevices(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	type deviceDTO struct {
-		DeviceID    string `json:"device_id"`
-		Alias       string `json:"alias"`
-		Status      string `json:"status"`
-		Platform    int    `json:"platform"`
-		ClientID    string `json:"client_id"`
-		VersionName string `json:"version_name"`
-		IsCurrent   bool   `json:"is_current"`
-	}
-	out := make([]deviceDTO, 0, len(devices))
+	out := make([]control.Device, 0, len(devices))
 	for _, d := range devices {
-		out = append(out, deviceDTO{
+		out = append(out, control.Device{
 			DeviceID:    d.DeviceID,
 			Alias:       d.Alias,
 			Status:      d.Status,
@@ -900,31 +895,6 @@ func (s *dashboardServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-type startTunnelRequest struct {
-	Official      bool               `json:"official"`
-	Kind          string             `json:"kind"` // serve, connect, share_serve, share_join
-	Label         string             `json:"label"`
-	DeviceID      string             `json:"device_id"`
-	ConfigURL     string             `json:"config_url"`
-	ShareID       string             `json:"share_id"`
-	ShareCode     string             `json:"share_code"`
-	Custom        bool               `json:"custom"`
-	CustomCode    string             `json:"custom_code"`
-	AuthMode      string             `json:"auth_mode"`
-	UseAccount    bool               `json:"use_account"`
-	PublishURL    string             `json:"publish_url"`
-	PublishSecret string             `json:"publish_secret"`
-	Transport     string             `json:"transport"`
-	P2PTimeoutSec int                `json:"p2p_timeout_seconds"`
-	Sessions      string             `json:"sessions"`
-	AllowLAN      bool               `json:"allow_lan"`
-	AllowedPorts  string             `json:"allowed_ports"`
-	LanDiscovery  bool               `json:"lan_discovery"`
-	LanMotd       string             `json:"lan_motd"`
-	Mappings      []auth.PortMapping `json:"mappings"`
-	UseConfigMap  bool               `json:"use_config_mappings"`
-}
-
 func (s *dashboardServer) handleTunnels(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -944,7 +914,7 @@ func (s *dashboardServer) handleTunnels(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, map[string]any{"tunnels": list})
 
 	case http.MethodPost:
-		req := startTunnelRequest{UseConfigMap: true}
+		req := control.StartTunnelRequest{UseConfigMap: true}
 		if err := decodeBody(r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON: %v", err))
 			return
@@ -1029,7 +999,7 @@ func dashboardRules(mappings []auth.PortMapping, limit int) ([]tunnel.Rule, erro
 	return rules, nil
 }
 
-func (s *dashboardServer) startTunnel(req startTunnelRequest) (*managedTunnel, error) {
+func (s *dashboardServer) startTunnel(req control.StartTunnelRequest) (*managedTunnel, error) {
 	cfg, err := s.readConfig()
 	if err != nil {
 		return nil, err
@@ -1092,6 +1062,7 @@ func (s *dashboardServer) startTunnel(req startTunnelRequest) (*managedTunnel, e
 		Sessions:     sessPol.target,
 		Rules:        rules,
 		AllowLAN:     policy.AllowLAN,
+		AllowedPorts: req.AllowedPorts,
 		LanDiscovery: req.LanDiscovery,
 		LanMotd:      req.LanMotd,
 		PublishURL:   strings.TrimSpace(req.PublishURL),

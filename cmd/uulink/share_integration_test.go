@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/wsyzxjn/uulink/internal/control"
 	"github.com/wsyzxjn/uulink/pkg/api"
 	"github.com/wsyzxjn/uulink/pkg/auth"
 	"github.com/wsyzxjn/uulink/pkg/tunnel"
@@ -166,7 +167,7 @@ func TestDashboardRestartKeepsGeneratedCode(t *testing.T) {
 	if err := auth.SaveConfigFile(s.configPath, cfg); err != nil {
 		t.Fatal(err)
 	}
-	first, err := s.startTunnel(startTunnelRequest{Kind: "share_serve", AuthMode: "custom", Custom: true})
+	first, err := s.startTunnel(control.StartTunnelRequest{Kind: "share_serve", AuthMode: "custom", Custom: true})
 	if err != nil || first.CustomCode == "" {
 		t.Fatalf("start: %v", err)
 	}

@@ -1,0 +1,5 @@
+{
+  "name": "UULink",
+  "out": "../../dist",
+  "icon": "../../internal/dashboard/icon.png"
+}

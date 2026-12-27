@@ -1,4 +1,4 @@
-"""Run go build or go test with the QUIC endpoint and BBR congestion control."""
+"""Build the CLI or MyGo desktop app, or run tests, with QUIC and BBR."""
 import json
 import os
 from pathlib import Path
@@ -15,8 +15,8 @@ def download_module(module, cwd, env):
 
 
 def main():
-    if len(sys.argv) < 2 or sys.argv[1] not in ("build", "test"):
-        sys.exit("usage: python3 build/quic/go.py {build|test} [go flags and packages]")
+    if len(sys.argv) < 2 or sys.argv[1] not in ("build", "test", "desktop"):
+        sys.exit("usage: python3 build/quic/go.py {build|test|desktop} [build or test arguments]")
     here = Path(__file__).resolve().parent
     root = here.parents[1]
     pion_module = "github.com/pion/webrtc/v4"
@@ -145,6 +145,19 @@ def main():
             ],
             cwd=root, env=environment, check=True,
         )
+        if sys.argv[1] == "desktop":
+            version = subprocess.check_output(
+                ["go", "list", "-m", "-f", "{{.Version}}", "github.com/egoist/mygo"],
+                cwd=root, env=environment, text=True,
+            ).strip()
+            # MyGo carries GOFLAGS into the app build and merges its production tags.
+            environment["GOFLAGS"] = (
+                f'{environment.get("GOFLAGS", "")} "-modfile={modfile}" -tags=desktop,uulink_quic'
+            ).strip()
+            return subprocess.run(
+                ["go", "run", f"github.com/egoist/mygo/cmd/mygo@{version}", "build", *sys.argv[2:]],
+                cwd=root, env=environment,
+            ).returncode
         tags = "uulink_quic,integration" if sys.argv[1] == "test" else "uulink_quic"
         return subprocess.run(
             ["go", sys.argv[1], f"-modfile={modfile}", f"-tags={tags}", *sys.argv[2:]],

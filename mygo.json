@@ -1,0 +1,7 @@
+{
+  "name": "UULink",
+  "slug": "uulink-desktop",
+  "identifier": "com.github.wsyzxjn.uulink",
+  "main": "./cmd/uulink",
+  "icon": "internal/dashboard/icon.png"
+}

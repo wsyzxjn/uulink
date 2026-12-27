@@ -18,7 +18,8 @@ uulink forwards TCP connections and UDP datagrams over the NetEase UU Remote net
 - Official client interoperability: Forward same-account TCP ports with official UU Remote clients over the FILE channel (`serve -official`, `connect -official`).
 - Headless account login: Prints an official login link to the terminal for you to open or scan on the UU Remote mobile client, then writes the resulting credentials into the configuration file. (No QR image is rendered; the link itself is printed.)
 - Share code mode: Connect using temporary remote-assistance share codes without requiring devices to belong to the same account.
-- Optional control API and web dashboard: Manage logins, tunnels, mappings, and live session telemetry via a Bearer-authenticated HTTP API and standalone multi-backend dashboard.
+- Optional control API: Manage logins, tunnels, mappings, and live session telemetry from a MyGo client over a Bearer-authenticated HTTP API.
+- [MyGo desktop and browser clients](#mygo-desktop-and-browser-clients) share a native Go interface. The desktop app includes its own local node.
 - Cross-platform: Runs on macOS, Linux, and Windows.
 - Container-ready: Multi-architecture Docker images (`linux/amd64`, `linux/arm64`) published by CI for headless deployments.
 
@@ -36,14 +37,47 @@ go build -o uulink ./cmd/uulink/
 GOOS=windows GOARCH=amd64 go build -o uulink.exe ./cmd/uulink
 ```
 
-For the optional web dashboard, download `uulink-web.tar.gz` from the same
-release (or build `web/` from source with `npm ci && npm run build`) and serve
-the static directory with any web server. Set `api.enabled` to `true` in
-`config.json` and run `uulink` (or any tunnel command). Connect the dashboard to
-the API (default `http://127.0.0.1:19800`) using `api.token` from `config.json`
-— if `api.token` and `UULINK_API_TOKEN` are unset, uulink generates a Bearer
-token on first start, saves it to `config.json`, and prints it to stderr. See
-[Control API](docs/configuration.md#control-api).
+#### MyGo desktop and browser clients
+
+Run these commands from the repository root. The desktop target uses the
+same QUIC and BBR build as the CLI. It puts the application under
+`dist/<os>-<arch>/`. For a quick SCTP-only development run, use
+`go run -tags desktop ./cmd/uulink`.
+
+```bash
+python3 build/quic/go.py desktop
+
+# Build the API-only client for browsers and serve it locally.
+mygo_version=$(go list -m -f '{{.Version}}' github.com/egoist/mygo)
+go run "github.com/egoist/mygo/cmd/mygo@$mygo_version" build -platform web ./cmd/dashboard
+python3 -m http.server 5174 --bind 127.0.0.1 --directory dist/web
+```
+
+The desktop app starts a private control API on a random loopback port
+with a per-launch token. It keeps its own `uulink/config.json` under
+`os.UserConfigDir()` (on macOS, `~/Library/Application Support/uulink/config.json`).
+Closing the window hides it when the tray is available. Quitting the app
+stops the built-in node and its tunnels.
+
+To manage a CLI node, enable `api.enabled` in its `config.json` and run
+`uulink` or a tunnel command. In **节点**, enter the
+[Control API](docs/configuration.md#control-api) URL (default
+`http://127.0.0.1:19800`) and the Bearer token from `api.token` or
+`UULINK_API_TOKEN`.
+Switching nodes leaves running tunnels alone. Remote nodes and tokens
+stay in memory until the app quits or the page reloads. The browser
+client at `http://127.0.0.1:5174/` always needs a running API.
+
+Both clients use `internal/dashboard` for QR login, device selection,
+tunnel management, default port mappings and recent logs.
+
+On the desktop's built-in node, open **创建隧道** or **同账号服务** and click
+**发现本机端口**. Search by port, process, protocol or address and click a
+service to add its port. The list stays on this computer. Selected ports
+override `allowed_ports` for this tunnel only, covering both TCP and UDP.
+Leave the field empty to keep the node's policy. The connecting peer enters
+the service port as **对端端口** and can use **选空闲端口** for its own local
+listener. A suggested port is free when checked and is not reserved.
 
 ### 2. Initialize Configuration
 

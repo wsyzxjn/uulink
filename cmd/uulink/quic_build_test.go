@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/wsyzxjn/uulink/internal/control"
 	"github.com/wsyzxjn/uulink/pkg/auth"
 	"github.com/wsyzxjn/uulink/pkg/peer"
 	"github.com/wsyzxjn/uulink/pkg/settings"
@@ -34,7 +35,7 @@ func TestUnsupportedQUICStopsBeforeTunnelStartup(t *testing.T) {
 		t.Fatalf("CLI must stop without retry: %v", err)
 	}
 	server := &dashboardServer{configPath: path}
-	if _, err := server.startTunnel(startTunnelRequest{Kind: "share_serve"}); !errors.Is(err, peer.ErrQUICUnavailable) || len(server.tunnels) != 0 {
+	if _, err := server.startTunnel(control.StartTunnelRequest{Kind: "share_serve"}); !errors.Is(err, peer.ErrQUICUnavailable) || len(server.tunnels) != 0 {
 		t.Fatalf("API must reject before scheduling a room: %v", err)
 	}
 	if err := peer.ValidateTCPProtocol(settings.Network{EnableQUIC: settings.BoolPtr(true)}, true); err != nil {

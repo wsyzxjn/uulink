@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"sort"
 	"strings"
 
@@ -86,19 +85,6 @@ func (e *usageError) Unwrap() error { return e.err }
 
 func usageErrorf(format string, args ...any) error {
 	return &usageError{err: fmt.Errorf(format, args...)}
-}
-
-func main() {
-	err := run(os.Args[1:], os.Stdout)
-	switch {
-	case err == nil:
-	case errors.As(err, new(*usageError)):
-		fmt.Fprintf(os.Stderr, "uulink: %v\n", err)
-		os.Exit(2)
-	default:
-		logging.Errorf("%v", err)
-		os.Exit(1)
-	}
 }
 
 // run parses args and executes the selected command. stdout receives help
