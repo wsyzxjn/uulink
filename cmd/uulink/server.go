@@ -249,19 +249,21 @@ func serveRoom(ctx context.Context, client *api.Client, cfg *auth.Config, rules 
 		if shareOptions.OnShareReady != nil {
 			shareOptions.OnShareReady(current.ConnectID, current.ConnectCode)
 		}
-		if shareOptions.ConfigPath != "" && (cfg.ShareID != current.ConnectID || cfg.CustomCode != shareOptions.CustomCode) {
+		// A temporary share leaves the saved fixed code available for the next start.
+		fixedCode := firstNonEmpty(shareOptions.CustomCode, cfg.CustomCode)
+		if shareOptions.ConfigPath != "" && (cfg.ShareID != current.ConnectID || cfg.CustomCode != fixedCode) {
 			if err := updateTunnelConfig(ctx, shareOptions.ConfigPath, func(saved *auth.Config) {
 				if saved.ShareID == cfg.ShareID {
 					saved.ShareID = current.ConnectID
 				}
 				if saved.CustomCode == cfg.CustomCode {
-					saved.CustomCode = shareOptions.CustomCode
+					saved.CustomCode = fixedCode
 				}
 			}); err != nil {
 				return fmt.Errorf("save share identity: %w", err)
 			}
 			cfg.ShareID = current.ConnectID
-			cfg.CustomCode = shareOptions.CustomCode
+			cfg.CustomCode = fixedCode
 		}
 		if shareOptions.PublishURL != "" {
 			if err := publishShareInfo(ctx, shareOptions.PublishURL, shareOptions.PublishSecret, &current, rules); err != nil {

@@ -188,7 +188,8 @@ func (a *app) tunnelCard(c *ui.Context, p palette, v tunnel) {
 
 		// Share credentials strip with one-click copy
 		if v.Kind == "share_serve" && v.ShareID != "" {
-			code := first(v.CustomCode, v.Code)
+			// The server supplies the complete join code, including both parts in dual mode.
+			code := first(v.Code, v.CustomCode)
 			ui.Row(c).Padding(9, 12).Gap(12).Radius(9).AlignItems(ui.Center).Wrap().
 				Background(p.accentSoft).Border(1, p.accentBorder).Children(func() {
 				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {

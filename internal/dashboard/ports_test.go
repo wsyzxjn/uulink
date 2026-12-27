@@ -41,6 +41,7 @@ func TestListeningServices(t *testing.T) {
 func TestPortPicker(t *testing.T) {
 	a := newApp(Node{Name: "本机", URL: "http://127.0.0.1:19800"})
 	a.HasJWT = true
+	a.account.Valid = true
 	a.loadPorts = func(d *portPicker) {
 		d.services = []localService{
 			{proto: "TCP", host: "127.0.0.1", port: 3000, name: "node"},

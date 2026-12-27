@@ -18,7 +18,7 @@ func (a *app) loadDesktopPorts(d *portPicker) {
 	allowLAN := a.AllowLAN
 	go func() {
 		services, err := discoverPorts(allowLAN)
-		a.win.Update(func() {
+		a.update(func() {
 			d.services, d.err, d.loading = services, err, false
 		})
 	}()

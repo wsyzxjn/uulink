@@ -62,7 +62,7 @@ policy flags.`,
 			meta := managedTunnel{
 				Official:  opts.official,
 				Kind:      "serve",
-				Label:     "被控服务 · " + hostname,
+				Label:     "同账号隧道 · " + hostname,
 				DeviceID:  cfg.DeviceID,
 				Transport: "auto",
 				Sessions:  sessions.target,

@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/skip2/go-qrcode"
 	"github.com/wsyzxjn/uulink/internal/control"
@@ -15,7 +14,7 @@ import (
 
 type app struct {
 	loadPorts func(*portPicker)
-	win       *mygo.Window
+	update    func(func())
 	local     Node
 	remotes   []Node
 	draft     Node
@@ -31,6 +30,9 @@ type session struct {
 	next                     time.Time
 	polling, busy            bool
 	problem, offline, notice string
+	account                  accountState
+	checkingAccount          bool
+	nextAccountCheck         time.Time
 	devices                  deviceList
 	qrImage                  *ui.Bitmap
 	filter                   string
@@ -61,12 +63,52 @@ func (a *app) open(page string) {
 	a.page = page
 	a.problem, a.notice = "", ""
 	a.next = time.Time{}
-	if page == "设备" && a.HasJWT {
+	if page == "账号" {
+		a.nextAccountCheck = time.Time{}
+	}
+	if page == "设备" && a.loggedIn() {
 		a.loadDevices()
 	}
 	if page == "端口映射" {
 		a.loadMappings()
 	}
+}
+
+func (s *session) loggedIn() bool {
+	return s.HasJWT && s.account.Valid
+}
+
+func (s *session) resetAccount() {
+	s.account = accountState{}
+	s.devices = deviceList{}
+	s.nextAccountCheck = time.Time{}
+}
+
+// /account checks the token with UU. Keep it off the two-second telemetry path.
+func (a *app) checkAccount() {
+	s := a.session
+	if !s.HasJWT || s.checkingAccount || s.qrImage != nil || time.Now().Before(s.nextAccountCheck) {
+		return
+	}
+	s.checkingAccount = true
+	userID := s.UserID
+	go func() {
+		account := s.node.readAccount()
+		a.update(func() {
+			s.checkingAccount = false
+			if a.session != s || !s.HasJWT || s.UserID != userID || s.qrImage != nil {
+				return
+			}
+			wasLoggedIn := s.loggedIn()
+			s.account = account
+			s.nextAccountCheck = time.Now().Add(time.Minute)
+			if !account.Valid {
+				s.devices = deviceList{}
+			} else if !wasLoggedIn && a.page == "设备" {
+				a.loadDevices()
+			}
+		})
+	}()
 }
 
 // Network work runs off the UI thread. Only apply results to their owning node.
@@ -79,7 +121,7 @@ func (a *app) action(work func(Node) error, done func()) {
 	s.problem, s.notice = "", ""
 	go func() {
 		err := work(s.node)
-		a.win.Update(func() {
+		a.update(func() {
 			if a.session != s {
 				return
 			}
@@ -96,7 +138,7 @@ func (a *app) action(work func(Node) error, done func()) {
 
 func (a *app) refresh(c *ui.Context) {
 	s := a.session
-	if a.win == nil || s.node.URL == "" || s.polling || s.busy {
+	if a.update == nil || s.node.URL == "" || s.polling || s.busy {
 		return
 	}
 	if delay := s.next.Sub(c.Now()); delay > 0 {
@@ -107,7 +149,7 @@ func (a *app) refresh(c *ui.Context) {
 	s.polling = true
 	go func() {
 		data, err := s.node.poll(logs, qr)
-		a.win.Update(func() {
+		a.update(func() {
 			s.polling = false
 			if a.session != s || s.busy || qr != (s.qrImage != nil) {
 				return
@@ -118,15 +160,21 @@ func (a *app) refresh(c *ui.Context) {
 				return
 			}
 			s.offline = ""
+			if !data.HasJWT || data.UserID != s.UserID {
+				s.resetAccount()
+			}
 			s.snapshot = data
 			if qr && !data.QR.Active {
 				s.qrImage = nil
 				if data.QR.Status == "confirmed" {
+					s.resetAccount()
+					s.next = time.Time{}
 					s.notice = "登录成功"
 				} else {
 					s.problem = first(data.QR.Error, "二维码已失效，请重新获取")
 				}
 			}
+			a.checkAccount()
 		})
 	}()
 }
@@ -203,6 +251,9 @@ func (f connectForm) request() (control.StartTunnelRequest, error) {
 		}
 	case 1:
 		req.CustomCode = strings.TrimSpace(f.code)
+		if req.CustomCode == "" {
+			req.AuthMode = "temporary"
+		}
 		req.AllowedPorts = strings.TrimSpace(f.allowedPorts)
 	case 2:
 		req.DeviceID = strings.TrimSpace(f.device)
@@ -214,10 +265,14 @@ func (f connectForm) request() (control.StartTunnelRequest, error) {
 		req.Official = f.official
 		req.AllowedPorts = strings.TrimSpace(f.allowedPorts)
 	case 4:
+		req.UseConfigMap = false
 		req.ConfigURL = strings.TrimSpace(f.remoteURL)
 		if req.ConfigURL == "" {
 			return req, fmt.Errorf("请输入配置链接")
 		}
+	}
+	if req.Official {
+		req.Sessions = "1"
 	}
 	if f.relay && req.Kind != "serve" && req.Kind != "share_serve" {
 		req.Transport = "relay"

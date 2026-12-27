@@ -902,6 +902,11 @@ func (s *dashboardServer) handleTunnels(w http.ResponseWriter, r *http.Request) 
 		list := make([]*managedTunnel, 0, len(s.tunnels))
 		for _, t := range s.tunnels {
 			cp := *t
+			if t.Kind == "connect" && t.ConfigURL != "" && t.telemetry != nil {
+				t.telemetry.mu.Lock()
+				cp.Rules = t.telemetry.remoteRules
+				t.telemetry.mu.Unlock()
+			}
 			if t.telemetry != nil && t.active() {
 				cp.tunnelTelemetrySnapshot = t.telemetry.snapshot()
 			}
@@ -1007,8 +1012,12 @@ func (s *dashboardServer) startTunnel(req control.StartTunnelRequest) (*managedT
 	if err := peer.ValidateTCPProtocol(cfg.Network, req.Official); err != nil {
 		return nil, err
 	}
+	req.ConfigURL = strings.TrimSpace(req.ConfigURL)
 	mappings := req.Mappings
-	if mappings == nil && req.UseConfigMap {
+	if req.Kind == "connect" && req.ConfigURL != "" {
+		// The controller resolves the document on each attempt, independently of local mappings.
+		mappings = nil
+	} else if mappings == nil && req.UseConfigMap {
 		mappings = cfg.Mappings
 	}
 	rules, err := dashboardRules(mappings, cfg.Network.SessionLimit)
@@ -1058,7 +1067,7 @@ func (s *dashboardServer) startTunnel(req control.StartTunnelRequest) (*managedT
 		CustomCode:   strings.TrimSpace(req.CustomCode),
 		AuthMode:     firstNonEmpty(req.AuthMode, "temporary"),
 		Transport:    string(transportMode),
-		ConfigURL:    strings.TrimSpace(req.ConfigURL),
+		ConfigURL:    req.ConfigURL,
 		Sessions:     sessPol.target,
 		Rules:        rules,
 		AllowLAN:     policy.AllowLAN,
@@ -1077,11 +1086,11 @@ func (s *dashboardServer) startTunnel(req control.StartTunnelRequest) (*managedT
 	switch req.Kind {
 	case "serve":
 		if cfg.JWT == "" {
-			return nil, fmt.Errorf("请先登录 UU 远程账号再启动同账号被控端 (serve)")
+			return nil, fmt.Errorf("请先登录 UU 远程账号再启动同账号隧道服务")
 		}
 		if mt.Label == "" {
 			hostname, _ := cfg.EffectiveHostname()
-			mt.Label = fmt.Sprintf("被控服务 · %s", hostname)
+			mt.Label = fmt.Sprintf("同账号隧道 · %s", hostname)
 		}
 		run = func(ctx context.Context) error {
 			return recoverTunnelContext(ctx, updateState, func(runCtx context.Context, ready func()) error {
@@ -1122,15 +1131,15 @@ func (s *dashboardServer) startTunnel(req control.StartTunnelRequest) (*managedT
 		}
 		if req.Kind == "share_join" {
 			if cfg.JWT == "" {
-				return nil, fmt.Errorf("控制端加入远程协助需要先登录 UU 远程账号")
+				return nil, fmt.Errorf("请先登录 UU 远程账号再连接隧道")
 			}
 			mt.ShareID = firstNonEmpty(mt.ShareID, cfg.ShareID)
 			mt.ShareCode = firstNonEmpty(mt.ShareCode, mt.CustomCode, cfg.CustomCode, cfg.ShareCode)
 			if mt.ShareID == "" || mt.ShareCode == "" {
-				return nil, fmt.Errorf("请输入协助连接 ID 和验证码")
+				return nil, fmt.Errorf("请输入连接 ID 和验证码")
 			}
 			if mt.Label == "" {
-				mt.Label = fmt.Sprintf("远程协助连接 · %s", mt.ShareID)
+				mt.Label = fmt.Sprintf("隧道连接 · %s", mt.ShareID)
 			}
 			controller.shareJoin = true
 			controller.shareID = mt.ShareID
@@ -1178,9 +1187,9 @@ func (s *dashboardServer) startTunnel(req control.StartTunnelRequest) (*managedT
 		mt.request.CustomCode = customCode
 		if mt.Label == "" {
 			if useCustom {
-				mt.Label = "远程协助 · 固定验证码"
+				mt.Label = "隧道服务 · 固定验证码"
 			} else {
-				mt.Label = "远程协助 · 临时协助码"
+				mt.Label = "隧道服务 · 临时验证码"
 			}
 		}
 		shareOpts := guestShareOptions{

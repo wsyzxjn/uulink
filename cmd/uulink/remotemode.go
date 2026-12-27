@@ -75,6 +75,7 @@ func runRemoteConfigController(ctx context.Context, client *api.Client, cfg *aut
 	if ctx.Err() != nil {
 		return nil
 	}
+	reportRemoteRules(ctx, rules)
 
 	lanMotd := firstNonEmpty(options.lanMotd, remoteCfg.LANMOTD)
 	return runController(ctx, client, cfg, secPolicy, controllerOptions{

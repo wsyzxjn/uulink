@@ -203,6 +203,67 @@ func TestTunnelRequestMappingSelection(t *testing.T) {
 			t.Fatalf("missing tunnel port override: %q", started.AllowedPorts)
 		}
 	}
+
+	cfg.SessionMode, cfg.Sessions = "manual", 2
+	if err := auth.SaveConfigFile(server.configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"connect", "serve"} {
+		started, err := server.startTunnel(control.StartTunnelRequest{
+			Kind: kind, DeviceID: "test-target", Official: true, Sessions: "1",
+			Mappings: []auth.PortMapping{{LocalPort: 12222, RemotePort: 22}},
+		})
+		if err != nil || started.Sessions != 1 {
+			t.Fatalf("official %s must override the manual pool: %v", kind, err)
+		}
+	}
+}
+
+func TestConfigURLReportsResolvedMappings(t *testing.T) {
+	joined := make(chan struct{}, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/room.json", func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`{"share_id":"room","share_code":"test","mapping":"udp/18080:80"}`))
+	})
+	mux.HandleFunc("/api/v2/room/join/share/by_code", func(w http.ResponseWriter, _ *http.Request) {
+		joined <- struct{}{}
+		w.Write([]byte(`{"code":1001,"msg":"stop after resolving the document"}`))
+	})
+	gateway := httptest.NewServer(mux)
+	defer gateway.Close()
+	s := &dashboardServer{configPath: filepath.Join(t.TempDir(), "config.json"), tunnels: make(map[string]*managedTunnel)}
+	defer s.stopAllTunnels()
+	cfg := &auth.Config{
+		ClientID: "local", JWT: "test", APIBaseURL: gateway.URL,
+		Mappings: []auth.PortMapping{{LocalPort: 19090, RemotePort: 90}},
+	}
+	if err := auth.SaveConfigFile(s.configPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	started, err := s.startTunnel(control.StartTunnelRequest{
+		Kind: "connect", ConfigURL: gateway.URL + "/room.json", UseConfigMap: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(started.Rules) != 0 {
+		t.Fatalf("advertised local defaults before fetching the document: %+v", started.Rules)
+	}
+	select {
+	case <-joined:
+	case <-time.After(3 * time.Second):
+		t.Fatal("controller did not reach the room from the document")
+	}
+	rec := httptest.NewRecorder()
+	s.handleTunnels(rec, httptest.NewRequest(http.MethodGet, "/api/tunnels", nil))
+	var result struct{ Tunnels []managedTunnel }
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || len(result.Tunnels) != 1 {
+		t.Fatalf("tunnel list: %s, %v", rec.Body, err)
+	}
+	rules := result.Tunnels[0].Rules
+	if len(rules) != 1 || rules[0].Protocol != "udp" || rules[0].LocalPort != 18080 || rules[0].TargetPort != 80 {
+		t.Fatalf("expected remote mappings, got %+v", rules)
+	}
 }
 
 func TestDashboardConfigUsesLocalLimitsAndSparseUpdates(t *testing.T) {

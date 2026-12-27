@@ -82,11 +82,26 @@ type status struct {
 	APIVersion              int `json:"api_version"`
 	Hostname, Version, GOOS string
 	HasJWT                  bool   `json:"has_jwt"`
+	CustomCode              string `json:"custom_code"`
 	AllowLAN                bool   `json:"allow_lan"`
 	UserID                  string `json:"user_id"`
 	Mappings                int    `json:"mappings_count"`
 	Active                  int    `json:"active_tunnels"`
 	QUIC                    bool   `json:"quic_available"`
+}
+
+type accountState struct {
+	Valid  bool   `json:"valid"`
+	UserID string `json:"user_id"`
+	Error  string `json:"error"`
+}
+
+func (n Node) readAccount() accountState {
+	var account accountState
+	if err := n.request("GET", "account", nil, &account); err != nil {
+		return accountState{Error: err.Error()}
+	}
+	return account
 }
 
 type tunnel struct {

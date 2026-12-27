@@ -46,6 +46,7 @@ type tunnelTelemetrySink struct {
 	peer         *peer.Peer
 	pool         *tunnel.SessionPool
 	tun          *tunnel.Tunnel
+	remoteRules  []tunnel.Rule
 	lastSampleAt time.Time
 	lastSent     uint64
 	lastRecv     uint64
@@ -58,6 +59,16 @@ func withTelemetrySink(ctx context.Context, sink *tunnelTelemetrySink) context.C
 		return ctx
 	}
 	return context.WithValue(ctx, telemetryContextKey{}, sink)
+}
+
+// Keep the latest validated document's rules for both CLI and API tunnels.
+// The controller treats each resolved slice as immutable across retries.
+func reportRemoteRules(ctx context.Context, rules []tunnel.Rule) {
+	if sink, _ := ctx.Value(telemetryContextKey{}).(*tunnelTelemetrySink); sink != nil {
+		sink.mu.Lock()
+		sink.remoteRules = rules
+		sink.mu.Unlock()
+	}
 }
 
 func attachTelemetry(ctx context.Context, p *peer.Peer, pool *tunnel.SessionPool, tun *tunnel.Tunnel) func() {

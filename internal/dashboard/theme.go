@@ -137,7 +137,7 @@ func card(c *ui.Context, p palette) ui.Element {
 
 func field(c *ui.Context, p palette, title, hint string, value *string) ui.Element {
 	var input ui.Element
-	ui.Column(c.Key("field:"+title)).Gap(6).Children(func() {
+	ui.Column(c.Key("field:" + title)).Gap(6).Children(func() {
 		ui.Text(c, title).FontSize(small).FontWeight(550).TextColor(p.textSecondary)
 		input = ui.TextInput(c.Key(title), value).Label(title).Placeholder(hint).
 			Height(inputHeight).Radius(8)
@@ -147,7 +147,7 @@ func field(c *ui.Context, p palette, title, hint string, value *string) ui.Eleme
 
 func fieldColumn(c *ui.Context, p palette, title, hint string, value *string, password bool) ui.Element {
 	var input ui.Element
-	ui.Column(c.Key("col:"+title)).Basis(0).Grow(1).MinWidth(0).Children(func() {
+	ui.Column(c.Key("col:" + title)).Basis(0).Grow(1).MinWidth(0).Children(func() {
 		input = field(c, p, title, hint, value)
 		if password {
 			input.Password()

@@ -14,12 +14,15 @@ import (
 
 func (a *app) startForm(mode int, device string) {
 	a.form = connectForm{mode: mode, device: device}
+	if mode == 1 {
+		a.form.code = a.CustomCode
+	}
 	a.open("新建隧道")
 }
 
 var modeHints = []string{
 	"输入对端分享的连接 ID 与验证码，快速接入目标网络服务。",
-	"将本机或内网服务发布为临时隧道，生成连接 ID 与验证码供他人接入。",
+	"生成连接 ID 与验证码，供他人访问本机或内网服务。",
 	"直接连接同一 UU 远程账号下的在线设备。",
 	"在当前节点启动同账号隧道服务，供其他已登录设备直连。",
 	"通过远程托管的配置链接自动拉取隧道参数并建立连接。",
@@ -54,7 +57,7 @@ func (a *app) connectView(c *ui.Context, p palette, tiny bool) {
 			ui.Text(c, modes[f.mode]).FontSize(heading).Bold()
 			muted(c, modeHints[f.mode])
 		})
-		if !a.HasJWT && f.mode != 1 {
+		if !a.loggedIn() && f.mode != 1 {
 			ui.Divider(c).Background(p.border)
 			ui.Row(c).Padding(12, 14).Gap(10).Radius(9).AlignItems(ui.Center).
 				Background(p.warningSoft).Border(1, p.warningBorder).Children(func() {
@@ -76,7 +79,8 @@ func (a *app) connectView(c *ui.Context, p palette, tiny bool) {
 				})
 			}
 		case 1:
-			field(c, p, "固定验证码", "可选，8–16 位字母与数字组合，留空自动生成", &f.code).Password()
+			field(c, p, "固定验证码", "可选，8–16 位字母与数字组合", &f.code).Password()
+			muted(c, "留空仅本次使用临时验证码，不会删除已保存的固定验证码。")
 		case 2:
 			field(c, p, "设备 ID", "输入目标设备 ID，或从设备列表选择", &f.device)
 		case 3:
@@ -139,6 +143,7 @@ func (a *app) connectView(c *ui.Context, p palette, tiny bool) {
 }
 
 func (a *app) nodesView(c *ui.Context, p palette, tiny bool) {
+	blockSwitch := a.busy || (a.qrImage != nil && a.offline == "")
 	nodes := a.remotes
 	if a.local.URL != "" {
 		nodes = append([]Node{a.local}, nodes...)
@@ -183,7 +188,7 @@ func (a *app) nodesView(c *ui.Context, p palette, tiny bool) {
 							statusPill(c, "当前节点", p.accentText, p.accentSoft, p.accentBorder)
 						} else {
 							secondaryButton(c, p, nil, "切换").Height(30).PaddingX(12).
-								Disabled(a.busy || a.qrImage != nil).OnClick(func() { a.selectNode(n) })
+								Disabled(blockSwitch).OnClick(func() { a.selectNode(n) })
 						}
 					})
 				})
@@ -191,7 +196,11 @@ func (a *app) nodesView(c *ui.Context, p palette, tiny bool) {
 		})
 	}
 	if a.qrImage != nil {
-		alertBanner(c, iconAlert, "请先完成或取消当前节点的扫码登录，再切换节点。", p.warning, p.warningSoft, p.warningBorder, nil)
+		message := "请先完成或取消当前节点的扫码登录，再切换节点。"
+		if a.offline != "" {
+			message = "节点已离线，可以切换节点。原节点可能仍在等待扫码确认。"
+		}
+		alertBanner(c, iconAlert, message, p.warning, p.warningSoft, p.warningBorder, nil)
 	}
 	card(c, p).Padding(18).Gap(12).Children(func() {
 		ui.Column(c).Gap(3).Children(func() {
@@ -210,7 +219,7 @@ func (a *app) nodesView(c *ui.Context, p palette, tiny bool) {
 		field(c, p, "API 令牌", "填写配置中的 api.token", &a.draft.Token).Password()
 		ui.Row(c).Justify(ui.End).PaddingTop(2).Children(func() {
 			primaryWithIcon(c, iconLink, "验证并连接").Height(35).PaddingX(16).
-				Disabled(a.busy || a.qrImage != nil).OnClick(a.addNode)
+				Disabled(blockSwitch).OnClick(a.addNode)
 		})
 	})
 }
@@ -239,41 +248,58 @@ func (a *app) accountView(c *ui.Context, p palette) {
 				statusPill(c, "请用 UU 远程 App 扫码登录", p.accentText, p.accentSoft, p.accentBorder)
 			}
 			secondaryButton(c, p, nil, "取消登录").Disabled(a.busy).OnClick(func() {
-				a.change("POST", "auth/qr/cancel", nil, func() { a.qrImage = nil; a.QR = qrState{} })
+				a.qrImage, a.QR = nil, qrState{}
+				if a.offline != "" {
+					a.problem = "已停止本地扫码等待，无法确认原节点是否取消登录。"
+					return
+				}
+				a.change("POST", "auth/qr/cancel", nil, func() {})
 			})
-		case a.HasJWT:
+		case a.loggedIn():
+			userID := first(a.account.UserID, a.UserID)
 			statusPill(c, "已登录", p.success, p.successSoft, p.successBorder)
 			ui.Row(c).Padding(9, 12).Gap(10).Radius(9).AlignItems(ui.Center).
 				Background(p.subtle).Border(1, p.border).Children(func() {
 				ui.Text(c, "用户 ID").FontSize(micro).FontWeight(600).TextColor(p.textMuted)
-				ui.Text(c, a.UserID).Font("monospace").FontSize(body).FontWeight(650).FontFeatures("tnum").Selectable()
+				ui.Text(c, userID).Font("monospace").FontSize(body).FontWeight(650).FontFeatures("tnum").Selectable()
 				copyBtn := ghostButton(c, p, iconCopy, "").Tooltip("复制用户 ID").Size(26, 26).Padding(0)
 				copyBtn.OnClick(func() {
-					c.WriteClipboard(a.UserID)
+					c.WriteClipboard(userID)
 					c.Toast("已复制用户 ID")
 				})
 			})
-			dangerButton(c, p, nil, "退出登录").Height(34).PaddingX(16).Disabled(a.busy).OnClick(func() {
-				a.change("POST", "auth/logout", nil, func() { a.devices = deviceList{}; a.HasJWT = false; a.UserID = "" })
-			})
+		case a.checkingAccount:
+			muted(c, "正在验证登录状态…")
 		default:
-			muted(c, "登录后可查看同账号在线设备，或使用验证码连接隧道。").TextAlign(ui.Center)
+			message := "登录后可查看同账号在线设备，或使用验证码连接隧道。"
+			if a.account.Error != "" {
+				message = "无法验证登录状态 · " + a.account.Error
+			} else if a.HasJWT {
+				message = "登录已失效，请重新扫码登录。"
+			}
+			muted(c, message).TextAlign(ui.Center)
 			primaryWithIcon(c, iconQR, "扫码登录").Height(36).PaddingX(20).Disabled(a.busy).OnClick(a.login)
+		}
+		if a.HasJWT && a.qrImage == nil {
+			dangerButton(c, p, nil, "退出登录").Height(34).PaddingX(16).Disabled(a.busy).OnClick(func() {
+				a.change("POST", "auth/logout", nil, func() {
+					a.HasJWT, a.UserID = false, ""
+					a.resetAccount()
+				})
+			})
 		}
 	})
 }
 
 func devicePlatformIcon(platform int) *ui.SVG {
-	switch platform {
-	case 3, 4:
+	if platform == 3 {
 		return iconPhone
-	default:
-		return iconNavDevices
 	}
+	return iconNavDevices
 }
 
 func (a *app) devicesView(c *ui.Context, p palette) {
-	if !a.HasJWT {
+	if !a.loggedIn() {
 		card(c, p).AlignItems(ui.Center).Padding(32, 24).Gap(12).Children(func() {
 			ui.Box(c).Size(44, 44).Radius(12).Background(p.subtle).Center().Children(func() {
 				ui.Icon(c, iconNavDevices).FontSize(20).TextColor(p.textMuted)
@@ -294,7 +320,7 @@ func (a *app) devicesView(c *ui.Context, p palette) {
 	}
 	card(c, p).Padding(0).Gap(0).Children(func() {
 		for idx, d := range a.devices.Devices {
-			online := strings.EqualFold(d.Status, "online")
+			online := strings.EqualFold(d.Status, "online") || strings.EqualFold(d.Status, "connected")
 			row := ui.Row(c.Key(d.DeviceID)).Padding(14, 18).Gap(13).AlignItems(ui.Center)
 			if idx > 0 {
 				row.BorderWidth(1, 0, 0, 0).BorderColor(p.border)
@@ -318,7 +344,11 @@ func (a *app) devicesView(c *ui.Context, p palette) {
 						if online {
 							statusPill(c, "在线", p.success, p.successSoft, p.successBorder)
 						} else {
-							statusPill(c, first(map[string]string{"offline": "离线"}[strings.ToLower(d.Status)], d.Status), p.textMuted, p.subtle, p.border)
+							label := d.Status
+							if strings.EqualFold(label, "offline") || strings.EqualFold(label, "disconnected") {
+								label = "离线"
+							}
+							statusPill(c, label, p.textMuted, p.subtle, p.border)
 						}
 						ui.Text(c, d.DeviceID).Font("monospace").FontSize(micro).TextColor(p.textMuted).Selectable()
 						if d.VersionName != "" {

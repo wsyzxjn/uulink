@@ -121,9 +121,9 @@ func runShareServe(g *globalOptions, opts *shareServeOptions) error {
 		return err
 	}
 	client := api.NewClient(cfg)
-	serveLabel := "远程协助 · 临时协助码"
+	serveLabel := "隧道服务 · 临时验证码"
 	if useCustom {
-		serveLabel = "远程协助 · 固定验证码"
+		serveLabel = "隧道服务 · 固定验证码"
 	}
 	serveMeta := managedTunnel{
 		Kind:       "share_serve",
@@ -254,7 +254,7 @@ func runShareJoin(g *globalOptions, opts *shareJoinOptions) error {
 	client := api.NewClient(cfg)
 	joinMeta := managedTunnel{
 		Kind:         "share_join",
-		Label:        "远程协助连接 · " + id,
+		Label:        "隧道连接 · " + id,
 		ShareID:      id,
 		ShareCode:    code,
 		Transport:    string(transportMode),

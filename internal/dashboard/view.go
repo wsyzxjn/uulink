@@ -21,16 +21,17 @@ func (a *app) run(ready func(*mygo.Window)) error {
 		opts := mygo.WindowOptions{
 			Title: "UULink", Width: 980, Height: 640, MinWidth: 680, MinHeight: 480,
 			BackgroundColor: "#F5F9FF",
-			Content: ui.View(a.view),
+			Content:         ui.View(a.view),
 		}
 		if runtime.GOOS == "darwin" {
 			opts.TitleBarStyle = mygo.TitleBarHiddenInset
 			opts.TrafficLightPosition = &mygo.Point{X: 20, Y: 22}
 			opts.Vibrancy = mygo.VibrancySidebar
 		}
-		a.win = mygo.NewWindow(opts)
+		win := mygo.NewWindow(opts)
+		a.update = win.Update
 		if ready != nil {
-			ready(a.win)
+			ready(win)
 		}
 	})
 	return mygo.App.Run()
@@ -131,7 +132,7 @@ func (a *app) sidebar(c *ui.Context, p palette, panel ui.Element, width float32)
 							ui.Text(c, fmt.Sprint(a.Mappings)).FontSize(micro).FontFeatures("tnum").TextColor(p.textMuted).SingleLine()
 						}
 					case "账号":
-						if a.HasJWT {
+						if a.loggedIn() {
 							statusDot(c, p.success, 7)
 						}
 					}
@@ -207,7 +208,7 @@ func (a *app) pageHeader(c *ui.Context, p palette, pad float32) {
 				a.tunnelActions(c, p, true)
 			}
 		case "设备":
-			if a.HasJWT {
+			if a.loggedIn() {
 				secondaryButton(c, p, iconRefresh, "刷新设备").Height(30).PaddingX(11).Disabled(a.busy).OnClick(a.loadDevices)
 			}
 		case "端口映射":

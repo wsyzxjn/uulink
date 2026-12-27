@@ -160,38 +160,62 @@ func TestStoppingGuestStartupCancelsShareQuery(t *testing.T) {
 	}
 }
 
-func TestDashboardRestartKeepsGeneratedCode(t *testing.T) {
+func newDashboardShareServer(t *testing.T, fixedCode string) *dashboardServer {
+	t.Helper()
 	cfg := guestTestGateway(t, http.NewServeMux())
+	cfg.CustomCode = fixedCode
 	s := &dashboardServer{configPath: filepath.Join(t.TempDir(), "config.json"), tunnels: make(map[string]*managedTunnel)}
-	defer s.stopAllTunnels()
+	t.Cleanup(s.stopAllTunnels)
 	if err := auth.SaveConfigFile(s.configPath, cfg); err != nil {
 		t.Fatal(err)
 	}
+	return s
+}
+
+func waitForDashboardShare(t *testing.T, s *dashboardServer, id, wantSavedCode string) managedTunnel {
+	t.Helper()
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		s.tunnelsMu.RLock()
+		share := *s.tunnels[id]
+		s.tunnelsMu.RUnlock()
+		saved, err := s.readConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if share.ShareID != "" && saved.ShareID == share.ShareID {
+			if saved.CustomCode != wantSavedCode {
+				t.Fatal("unexpected saved fixed code")
+			}
+			return share
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("share ID not persisted")
+	return managedTunnel{}
+}
+
+func TestDashboardTemporarySharePreservesFixedCode(t *testing.T) {
+	const fixedCode = "Saved123"
+	s := newDashboardShareServer(t, fixedCode)
+	started, err := s.startTunnel(control.StartTunnelRequest{Kind: "share_serve", AuthMode: "temporary"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	share := waitForDashboardShare(t, s, started.ID, fixedCode)
+	if share.CustomCode != "" || share.ShareCode != "TEMPCODE" {
+		t.Fatal("temporary share did not use the gateway's temporary code")
+	}
+}
+
+func TestDashboardRestartKeepsGeneratedCode(t *testing.T) {
+	s := newDashboardShareServer(t, "")
 	first, err := s.startTunnel(control.StartTunnelRequest{Kind: "share_serve", AuthMode: "custom", Custom: true})
 	if err != nil || first.CustomCode == "" {
 		t.Fatalf("start: %v", err)
 	}
-	waitForShare := func(id string) string {
-		t.Helper()
-		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
-			s.tunnelsMu.RLock()
-			shareID := s.tunnels[id].ShareID
-			s.tunnelsMu.RUnlock()
-			saved, err := s.readConfig()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if shareID != "" && saved.ShareID == shareID && saved.CustomCode == first.CustomCode {
-				return shareID
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		t.Fatal("share not persisted")
-		return ""
-	}
-	id := waitForShare(first.ID)
+	id := waitForDashboardShare(t, s, first.ID, first.CustomCode).ShareID
 	restarted, err := s.restartTunnel(first.ID)
-	if err != nil || restarted.CustomCode != first.CustomCode || waitForShare(restarted.ID) != id {
+	if err != nil || restarted.CustomCode != first.CustomCode || waitForDashboardShare(t, s, restarted.ID, first.CustomCode).ShareID != id {
 		t.Fatalf("restart changed the fixed share: %v", err)
 	}
 }

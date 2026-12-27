@@ -1,10 +1,16 @@
 package dashboard
 
 import (
+	"image"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/wsyzxjn/uulink/internal/control"
+	"github.com/wsyzxjn/uulink/pkg/auth"
 	"github.com/wsyzxjn/uulink/pkg/logging"
 )
 
@@ -98,8 +104,141 @@ func TestConnectForm(t *testing.T) {
 	for mode, kind := range []string{"share_join", "share_serve", "connect", "serve", "connect"} {
 		f := connectForm{mode: mode, id: "123", code: "code", device: "device", remoteURL: "https://example.org/share.json"}
 		req, err := f.request()
-		if err != nil || req.Kind != kind || !req.UseConfigMap {
+		if err != nil || req.Kind != kind || req.UseConfigMap != (mode != 4) {
 			t.Fatalf("%+v %v", req, err)
+		}
+	}
+}
+
+func TestOfficialFormOverridesSessionCount(t *testing.T) {
+	for _, mode := range []int{2, 3} {
+		f := connectForm{mode: mode, device: "peer", official: true}
+		if req, err := f.request(); err != nil || !req.Official || req.Sessions != "1" {
+			t.Fatalf("official mode %d: %+v, %v", mode, req, err)
+		}
+		f.official = false
+		if req, err := f.request(); err != nil || req.Sessions != "" {
+			t.Fatalf("normal mode %d must inherit the node's policy: %+v, %v", mode, req, err)
+		}
+	}
+}
+
+func TestCreateFormUsesSavedCodeOnlyForServing(t *testing.T) {
+	a := newApp(Node{})
+	a.CustomCode = "Saved123"
+	a.startForm(1, "")
+	if req, err := a.form.request(); err != nil || req.CustomCode != a.CustomCode {
+		t.Fatalf("fixed share: %+v, %v", req, err)
+	}
+	a.form.code = " "
+	if req, err := a.form.request(); err != nil || req.CustomCode != "" || req.AuthMode != "temporary" || a.CustomCode != "Saved123" {
+		t.Fatalf("temporary share: %+v, %v", req, err)
+	}
+	a.startForm(0, "")
+	if a.form.code != "" {
+		t.Fatal("local fixed code appeared in the join form")
+	}
+}
+
+func TestOfflineQRAllowsLeavingNode(t *testing.T) {
+	local := Node{Name: "本机", URL: "http://127.0.0.1:19800"}
+	remote := Node{Name: "远端", URL: "https://example.org"}
+	a := newApp(local)
+	a.remotes = []Node{remote}
+	a.selectNode(remote)
+	a.qrImage = ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 8, 8)))
+	a.QR = qrState{Active: true, Status: "pending"}
+	a.open("节点")
+	tt := ui.NewTester(a.view, 980, 680)
+	if err := tt.Click("切换"); err != nil || a.node != remote {
+		t.Fatalf("online login must be completed or cancelled first: %v", err)
+	}
+	a.offline = "offline"
+	tt.Frame()
+	if err := tt.Click("验证并连接"); err != nil || a.problem == "" {
+		t.Fatalf("new node form is still blocked: %v", err)
+	}
+	if err := tt.Click("切换"); err != nil || a.node != local || a.qrImage != nil || a.QR.Active {
+		t.Fatalf("unable to return to the built-in node: %v (%v)", err, tt.Texts())
+	}
+}
+
+func TestOfflineQRCancelStopsLocalPolling(t *testing.T) {
+	a := newApp(Node{Name: "远端", URL: "https://example.org"})
+	a.open("账号")
+	a.qrImage = ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 8, 8)))
+	a.QR = qrState{Active: true, Status: "scanned"}
+	a.offline = "offline"
+	tt := ui.NewTester(a.view, 980, 800)
+	if err := tt.Click("取消登录"); err != nil {
+		t.Fatal(err)
+	}
+	if a.busy || a.qrImage != nil || a.QR.Active || !tt.HasText("扫码登录") || !strings.Contains(a.problem, "无法确认") {
+		t.Fatalf("offline cancel must leave the account usable and warn about the remote login: %v", tt.Texts())
+	}
+}
+
+func TestAccountValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, response, want string
+		valid                bool
+	}{
+		{"expired", `{"logged_in":false,"valid":false}`, "登录已失效", false},
+		{"unavailable", `{"logged_in":true,"valid":false,"error":"timeout"}`, "无法验证登录状态", false},
+		{"valid", `{"logged_in":true,"valid":true,"user_id":"verified"}`, "已登录", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+				w.Write([]byte(`{"api_version":1,"has_jwt":true,"user_id":"saved"}`))
+			})
+			mux.HandleFunc("/api/tunnels", func(w http.ResponseWriter, r *http.Request) {
+				w.Write([]byte(`{"tunnels":[]}`))
+			})
+			mux.HandleFunc("/api/account", func(w http.ResponseWriter, r *http.Request) {
+				w.Write([]byte(tc.response))
+			})
+			server := httptest.NewServer(mux)
+			defer server.Close()
+			a := newApp(Node{URL: server.URL})
+			a.open("账号")
+			updates := make(chan func(), 2)
+			a.update = func(fn func()) { updates <- fn }
+			tt := ui.NewTester(a.view, 980, 680)
+			// Apply the telemetry and account callbacks on the same thread as the view.
+			for range 2 {
+				select {
+				case update := <-updates:
+					update()
+				case <-time.After(3 * time.Second):
+					t.Fatalf("missing update: %v", tt.Texts())
+				}
+			}
+			tt.Frame()
+			if !strings.Contains(strings.Join(tt.Texts(), " "), tc.want) || tt.HasText("扫码登录") == tc.valid || a.loggedIn() != tc.valid {
+				t.Fatal(tt.Texts())
+			}
+			if tc.valid && !tt.HasText("verified") {
+				t.Fatal("missing verified account ID")
+			}
+		})
+	}
+}
+
+func TestDevicePlatformAndConnectionStatus(t *testing.T) {
+	if devicePlatformIcon(auth.MacPlatform) != iconNavDevices || devicePlatformIcon(auth.WindowsPlatform) != iconNavDevices {
+		t.Fatal("desktop platform rendered as a phone")
+	}
+	a := newApp(Node{})
+	a.HasJWT, a.account.Valid = true, true
+	a.page = "设备"
+	a.devices.Devices = []control.Device{{DeviceID: "desktop", Platform: auth.MacPlatform}}
+	tt := ui.NewTester(a.view, 980, 640)
+	for status, want := range map[string]string{"CONNECTED": "在线", "online": "在线", "disconnected": "离线", "OFFLINE": "离线", "busy": "busy"} {
+		a.devices.Devices[0].Status = status
+		tt.Frame()
+		if !tt.HasText(want) {
+			t.Errorf("%s: %v", status, tt.Texts())
 		}
 	}
 }
@@ -162,6 +301,15 @@ func TestTunnelCopyAndLogFilter(t *testing.T) {
 	}
 	if got := tt.Clipboard(); got != "连接 ID: 123456  验证码: ABCDEF  对端端口: 8080,8443" {
 		t.Fatalf("missing service ports: %q", got)
+	}
+	a.Tunnels[0].CustomCode = "Fixed123"
+	a.Tunnels[0].Code = "ABCDEFGHFixed123"
+	tt.Frame()
+	if err := tt.Click("复制连接信息"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText(a.Tunnels[0].Code) || !strings.Contains(tt.Clipboard(), a.Tunnels[0].Code) {
+		t.Fatalf("dual mode lost part of the join code: %q", tt.Clipboard())
 	}
 
 	tt.SetDark(true)
