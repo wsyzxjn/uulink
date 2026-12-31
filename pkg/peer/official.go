@@ -29,6 +29,9 @@ type OfficialChannels struct {
 	ready        sync.Once
 	writeMu      sync.Mutex
 	timeout      time.Duration
+	// SyncConnectType announces the port-mapping connection type after the
+	// control handshake. Set it only for peers that support connect_type_sync.
+	SyncConnectType bool
 }
 
 func NewOfficialChannels(timeout time.Duration) *OfficialChannels {
@@ -101,8 +104,10 @@ func (o *OfficialChannels) attach(p *Peer, dc *webrtc.DataChannel, initiator boo
 				return
 			}
 		}
-		var seq uint64
+		// A handshake reply needs a nonzero sequence for the peer's echo.
+		seq := uint64(1)
 		if label == officialControl && initiator {
+			seq = 0
 			for range 3 {
 				_ = channel.SetWriteDeadline(time.Now().Add(o.timeout))
 				if _, err := channel.Write(gvpb.ControlHandshake(seq, uint64(time.Now().Unix()), p.capability)); err != nil {
@@ -126,20 +131,45 @@ func (o *OfficialChannels) attach(p *Peer, dc *webrtc.DataChannel, initiator boo
 			case officialFile:
 				o.handler(buf[:size])
 			case officialControl:
-				if text || echoed {
+				if text {
 					continue
 				}
-				echoed, err = o.answerControl(p, channel, buf[:size], seq)
-				if err != nil {
-					return
+				if !echoed {
+					echoed, err = o.answerControl(p, channel, buf[:size], seq, initiator)
+					if err != nil {
+						return
+					}
+					if !echoed {
+						continue
+					}
+					seq += 2
+					if initiator && o.SyncConnectType {
+						_ = channel.SetWriteDeadline(time.Now().Add(o.timeout))
+						if _, err := channel.Write(gvpb.ConnectTypeSync(1, seq, uint64(time.Now().Unix()))); err != nil {
+							return
+						}
+						seq++
+					}
+					continue
+				}
+				if reply := gvpb.ConnectTypeSyncReply(buf[:size], seq, uint64(time.Now().Unix())); reply != nil {
+					_ = channel.SetWriteDeadline(time.Now().Add(o.timeout))
+					if _, err := channel.Write(reply); err != nil {
+						return
+					}
+					seq++
 				}
 			}
 		}
 	})
 }
 
-func (o *OfficialChannels) answerControl(p *Peer, control datachannel.ReadWriteCloserDeadliner, request []byte, seq uint64) (bool, error) {
-	reply := gvpb.ControlEcho(request, seq, uint64(time.Now().Unix()))
+func (o *OfficialChannels) answerControl(p *Peer, control datachannel.ReadWriteCloserDeadliner, request []byte, seq uint64, initiator bool) (bool, error) {
+	answer := gvpb.ControlHandshakeReply
+	if initiator {
+		answer = gvpb.ControlEcho
+	}
+	reply := answer(request, seq, uint64(time.Now().Unix()))
 	if reply == nil {
 		return false, nil
 	}

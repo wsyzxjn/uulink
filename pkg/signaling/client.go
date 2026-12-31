@@ -108,10 +108,10 @@ type ConnectConfig struct {
 	Network     settings.Network
 	UserAgent   string
 	GatewayURL  string // wss://sig-3207-z2.nrd.nie.163.com/
-	NRDAuth     string // X-NRD-AUTH token from room/join
-	ReconnKey   string // X-NRD-RECONN-KEY for reconnection
+	NRDAuth     string // X-Param-Auth token from room/join
+	ReconnKey   string // X-Param-Reconn-Key for reconnection
 	Controlling bool   // true = controller, false = controlled
-	Version     string // streamer_version, default V4.14.2
+	Version     string // streamer_version, default V5.4.1
 }
 
 // Connect establishes a socket.io connection to the signaling gateway.
@@ -141,10 +141,10 @@ func Connect(cfg *ConnectConfig) (*Client, error) {
 	wsURL := u + "socket.io/?EIO=4&transport=websocket&t=" + ts
 
 	header := http.Header{}
-	header.Set("X-NRD-AUTH", cfg.NRDAuth)
-	header.Set("X-NRD-CONTROLLING", controlling)
+	header.Set("X-Param-Auth", cfg.NRDAuth)
+	header.Set("X-Param-Controlling", controlling)
 	if cfg.ReconnKey != "" {
-		header.Set("X-NRD-RECONN-KEY", cfg.ReconnKey)
+		header.Set("X-Param-Reconn-Key", cfg.ReconnKey)
 	}
 	header.Set("streamer_flag", `{"sdp_flags":{"gzip_sdp":true}}`)
 	header.Set("streamer_version", version)

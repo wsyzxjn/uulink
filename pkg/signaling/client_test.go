@@ -13,6 +13,33 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+func TestSignalingUpgradeHeaders(t *testing.T) {
+	requests := make(chan http.Header, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.Header.Clone()
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+	gateway := "ws" + strings.TrimPrefix(server.URL, "http")
+	for _, controlling := range []bool{false, true} {
+		cfg := ConnectConfig{GatewayURL: gateway, NRDAuth: "room-token", Controlling: controlling}
+		role := "0"
+		if controlling {
+			cfg.ReconnKey, role = "resume-key", "1"
+		}
+		_, err := Connect(&cfg)
+		select {
+		case h := <-requests:
+			if h.Get("X-Param-Auth") != cfg.NRDAuth || h.Get("X-Param-Controlling") != role ||
+				h.Get("X-Param-Reconn-Key") != cfg.ReconnKey || (!controlling && len(h.Values("X-Param-Reconn-Key")) != 0) {
+				t.Fatalf("unexpected upgrade headers: %v", h)
+			}
+		default:
+			t.Fatalf("no upgrade request: %v", err)
+		}
+	}
+}
+
 func TestClientCloseIsConcurrentSafe(t *testing.T) {
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

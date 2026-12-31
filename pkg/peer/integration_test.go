@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/pion/datachannel"
 	"github.com/pion/stun/v3"
 	"github.com/pion/webrtc/v4"
 	"github.com/wsyzxjn/uulink/pkg/proto/gvpb"
@@ -66,7 +67,7 @@ func (s *fakeSignalingServer) Close() {
 
 func (s *fakeSignalingServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	role := "controlled"
-	if r.Header.Get("X-NRD-CONTROLLING") == "1" {
+	if r.Header.Get("X-Param-Controlling") == "1" {
 		role = "controller"
 	}
 
@@ -305,6 +306,10 @@ func testSymmetricTunnel(t *testing.T, official, controllerQUIC, controlledQUIC 
 			}
 			go func() {
 				defer conn.Close()
+				if official {
+					_, _ = io.Copy(conn, conn)
+					return
+				}
 				payload, err := io.ReadAll(conn)
 				if err == nil {
 					_, _ = conn.Write(payload)
@@ -370,6 +375,7 @@ func testSymmetricTunnel(t *testing.T, official, controllerQUIC, controlledQUIC 
 	if official {
 		servingChannels = NewOfficialChannels(5 * time.Second)
 		joiningChannels = NewOfficialChannels(5 * time.Second)
+		joiningChannels.SyncConnectType = true
 	}
 	controlled, err := NewControlled(&Config{
 		Official: servingChannels,
@@ -459,8 +465,8 @@ func testSymmetricTunnel(t *testing.T, official, controllerQUIC, controlledQUIC 
 	}
 
 	echoes := make(chan string, 2)
-	go echoThroughTunnel(t, listenerAddr.String(), "controller-to-controlled", echoes)
-	go echoThroughTunnel(t, reverseListenerAddr.String(), "controlled-to-controller", echoes)
+	go echoThroughTunnel(t, listenerAddr.String(), "controller-to-controlled", !official, echoes)
+	go echoThroughTunnel(t, reverseListenerAddr.String(), "controlled-to-controller", !official, echoes)
 
 	for range 2 {
 		select {
@@ -518,16 +524,28 @@ func testSymmetricTunnel(t *testing.T, official, controllerQUIC, controlledQUIC 
 		t.Fatal("rejected connection timed out instead of closing")
 	}
 	controlledTunnel.SetSecurityPolicy(tunnel.SecurityPolicy{})
-	echoThroughTunnel(t, listenerAddr.String(), "allowed again", echoes)
+	echoThroughTunnel(t, listenerAddr.String(), "allowed again", !official, echoes)
 	if got := <-echoes; got != "allowed again" {
 		t.Fatalf("after rejection: %q", got)
 	}
 
 	if official {
 		body := strings.Repeat("ack window", 560000)
-		echoThroughTunnel(t, listenerAddr.String(), body, echoes)
+		echoThroughTunnel(t, listenerAddr.String(), body, false, echoes)
 		if got := <-echoes; got != body {
 			t.Fatalf("official multi-window transfer: got %d bytes, want %d", len(got), len(body))
+		}
+		// FILE forwarding can work even when the CONTROL handshake stalls.
+		// Expect three greetings, the echo and sync, plus both replies.
+		joiningChannels.mu.Lock()
+		dc := joiningChannels.channels[officialControl].(*datachannel.DataChannel)
+		joiningChannels.mu.Unlock()
+		deadline := time.Now().Add(2 * time.Second)
+		for dc.MessagesReceived() < 2 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if sent, received := dc.MessagesSent(), dc.MessagesReceived(); sent != 5 || received != 2 {
+			t.Fatalf("CONTROL handshake and connect_type_sync: sent %d, received %d", sent, received)
 		}
 	} else {
 		if err := controller.SendControl([]byte("control-test")); err != nil {
@@ -575,7 +593,7 @@ func testSymmetricTunnel(t *testing.T, official, controllerQUIC, controlledQUIC 
 	}
 }
 
-func echoThroughTunnel(t *testing.T, address, payload string, result chan<- string) {
+func echoThroughTunnel(t *testing.T, address, payload string, halfClose bool, result chan<- string) {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", address, time.Second)
 	if err != nil {
@@ -594,9 +612,11 @@ func echoThroughTunnel(t *testing.T, address, payload string, result chan<- stri
 		}
 		return
 	}
-	if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
-		result <- err.Error()
-		return
+	if halfClose {
+		if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+			result <- err.Error()
+			return
+		}
 	}
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	buf := make([]byte, len(payload))

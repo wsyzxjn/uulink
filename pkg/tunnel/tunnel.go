@@ -644,6 +644,9 @@ func interrupt(ch tcpChannel, conn net.Conn) {
 	}
 }
 
+// bridge copies both directions until they end. Native channels keep the other
+// direction open after an EOF. An official mapping FIN closes the whole stream:
+// UU Remote drops later data and sends no FIN in reply.
 func (t *Tunnel) bridge(ctx context.Context, conn net.Conn, ch tcpChannel) {
 	t.configureTCPConn(conn)
 	t.activeStreams.Add(1)
@@ -654,6 +657,7 @@ func (t *Tunnel) bridge(ctx context.Context, conn net.Conn, ch tcpChannel) {
 	stop := context.AfterFunc(ctx, func() { interrupt(ch, conn) })
 	defer stop()
 
+	_, fullClose := ch.(*officialStream)
 	sendDone := make(chan error, 1)
 	recvDone := make(chan error, 1)
 	peerEOF := make(chan struct{}, 1)
@@ -682,7 +686,7 @@ func (t *Tunnel) bridge(ctx context.Context, conn net.Conn, ch tcpChannel) {
 		select {
 		case err := <-sendDone:
 			sendDone = nil
-			if err != nil {
+			if err != nil || fullClose {
 				interrupt(ch, conn)
 				continue
 			}
@@ -767,6 +771,9 @@ func (t *Tunnel) receiveTCP(conn net.Conn, ch tcpChannel, peerEOF chan<- struct{
 			return fmt.Errorf("unexpected data after tcp eof")
 		}
 		if n == 0 {
+			if mapping {
+				return io.EOF
+			}
 			if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
 				return err
 			}

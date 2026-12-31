@@ -205,7 +205,7 @@ func (c *Client) reportRequest(ctx context.Context, method, baseURL, path, repor
 		"x-param-nonce":  nonce,
 		"x-param-sv":     c.cfg.Identity().StreamerVersion,
 	}
-	headers["x-param-sign"] = auth.SignWithKey(c.cfg.Identity().SigningKey, method, fullURL, headers, bodyStr)
+	headers["x-param-sign"] = auth.SignWithKey(auth.RelayReportSigningKey, method, fullURL, headers, bodyStr)
 
 	var bodyReader io.Reader
 	if bodyBytes != nil {

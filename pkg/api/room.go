@@ -8,7 +8,7 @@ import (
 // RoomConnectionInfo holds everything needed to connect to the signaling gateway.
 type RoomConnectionInfo struct {
 	RoomID          string   // may be empty (token identifies the room)
-	Token           string   // X-NRD-AUTH token
+	Token           string   // X-Param-Auth token
 	SignalingServer string   // primary gateway URL
 	SignalingList   []string // all gateway URLs
 	ReportURL       string   // relay report URL

@@ -221,6 +221,7 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 	var official *peer.OfficialChannels
 	if options.official {
 		official = peer.NewOfficialChannels(transportTimeout)
+		official.SyncConnectType = supportsConnectTypeSync(ctx, client, options.deviceID)
 	}
 	expandSet := newSessionSet(ctx, cfg.Network.BondTCP && official == nil)
 	defer expandSet.closeAll()
@@ -412,4 +413,31 @@ func runController(ctx context.Context, client *api.Client, cfg *auth.Config, se
 		_ = p.Close()
 		_ = sig.Close()
 	}, err)
+}
+
+// supportsConnectTypeSync follows the official ability table, where Windows and
+// macOS clients accept connect_type_sync from version 4.54.0.
+func supportsConnectTypeSync(ctx context.Context, client *api.Client, deviceID string) bool {
+	devices, err := client.GetDeviceListContext(ctx)
+	if err != nil {
+		logging.Debugf("device list for connect_type_sync: %v", err)
+		return false
+	}
+	for _, device := range devices {
+		if device.DeviceID == deviceID {
+			return acceptsConnectTypeSync(device)
+		}
+	}
+	return false
+}
+
+func acceptsConnectTypeSync(device api.DeviceInfo) bool {
+	if device.Platform != auth.WindowsPlatform && device.Platform != auth.MacPlatform {
+		return false
+	}
+	var major, minor int
+	if _, err := fmt.Sscanf(device.VersionName, "%d.%d", &major, &minor); err != nil {
+		return false
+	}
+	return major > 4 || major == 4 && minor >= 54
 }

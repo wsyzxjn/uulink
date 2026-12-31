@@ -141,3 +141,103 @@ func TestOfficialLargeDataFrameGetsOneAckAfterDelivery(t *testing.T) {
 		t.Fatalf("one DATA frame produced %d additional ACKs", len(acks))
 	}
 }
+
+func TestOfficialFINClosesWholeStream(t *testing.T) {
+	for _, remoteFIN := range []bool{true, false} {
+		t.Run(map[bool]string{true: "remote", false: "local"}[remoteFIN], func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			tun, err := NewTunnelWithSettings([]Rule{{ID: "42"}}, NewSessionPool(1, nil), settings.Network{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tun.Stop()
+			fins := make(chan struct{}, 1)
+			receive := tun.UseOfficialMapping(func(raw []byte) error {
+				message, err := gvpb.DecodeMessage(raw)
+				if err == nil && message.PortMappingFrame.Type == gvpb.TypeFin {
+					fins <- struct{}{}
+				}
+				return err
+			}, true)
+			stream := tun.official.register(t.Context(), mappingStreamID{rule: "42", stream: "1"})
+			defer stream.close()
+			app, err := net.Dial("tcp", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer app.Close()
+			conn, err := listener.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			go func() { tun.bridge(t.Context(), conn, stream); close(done) }()
+			deliver := func(kind gvpb.FrameType, payload []byte) {
+				message := gvpb.Message{PortMappingFrame: &gvpb.PortMappingFrame{SessionID: "1", RuleID: "42", StreamID: "1", Type: kind, Payload: payload}}
+				raw, err := message.Encode()
+				if err != nil {
+					t.Error(err)
+				}
+				receive(raw)
+			}
+			want := ""
+			if remoteFIN {
+				want = "last bytes"
+				deliver(gvpb.TypeData, []byte(want))
+				deliver(gvpb.TypeFin, nil)
+			} else if err := app.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			_ = app.SetReadDeadline(time.Now().Add(5 * time.Second))
+			got, err := io.ReadAll(app)
+			if err != nil || string(got) != want {
+				t.Fatalf("read %q before close, want %q: %v", got, want, err)
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("stream stayed half-open after FIN")
+			}
+			if !remoteFIN {
+				select {
+				case <-fins:
+				default:
+					t.Fatal("local EOF did not send FIN")
+				}
+			}
+		})
+	}
+}
+
+func TestOfficialWindowOnlyAppliesToAcknowledgingPeers(t *testing.T) {
+	tun, err := NewTunnelWithSettings([]Rule{{ID: "42"}}, NewSessionPool(1, nil), settings.Network{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tun.Stop()
+	receive := tun.UseOfficialMapping(func([]byte) error { return nil }, true)
+	stream := tun.official.register(t.Context(), mappingStreamID{rule: "42", stream: "1"})
+	defer stream.close()
+	_ = stream.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	for frame := range 3 * cap(stream.window) {
+		if _, err := stream.Write([]byte("x")); err != nil {
+			t.Fatalf("frame %d stalled without DATA_ACK: %v", frame, err)
+		}
+	}
+	raw, err := (&gvpb.Message{PortMappingFrame: &gvpb.PortMappingFrame{SessionID: "1", RuleID: "42", StreamID: "1", Type: gvpb.TypeDataAck}}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	receive(raw)
+	_ = stream.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, err := stream.Write([]byte("x")); err != nil {
+		t.Fatalf("DATA_ACK did not free one slot: %v", err)
+	}
+	if _, err := stream.Write([]byte("x")); err == nil {
+		t.Fatal("window did not limit a peer that acknowledges DATA")
+	}
+}

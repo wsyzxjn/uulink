@@ -47,12 +47,37 @@ func mustHex(t *testing.T, s string) []byte {
 	return b
 }
 
-func TestControlEchoUsesRemoteSequenceAndFlags(t *testing.T) {
+func TestControlEchoUsesRemoteSequenceAndOwnFlags(t *testing.T) {
 	input := mustHex(t, "08291a080801220410f20101")
 	got := ControlEcho(input, 3, 1234)
-	want := mustHex(t, "080310d2091a140801120a7b22736571223a34317d220410f20101")
+	want := mustHex(t, "080310d2091a220801120a7b22736571223a34317d2212080410021802200128013002380240034801")
 	if !bytes.Equal(got, want) || ControlEcho(ControlHandshake(1, 1234, nil), 3, 1234) != nil {
 		t.Fatalf("control echo %x, want %x", got, want)
+	}
+}
+
+func TestConnectTypeSyncRoundTrip(t *testing.T) {
+	request := ConnectTypeSync(7, 5, 1234)
+	if want := mustHex(t, "080510d209aa01090a0208079a02020809"); !bytes.Equal(request, want) {
+		t.Fatalf("connect type sync %x, want %x", request, want)
+	}
+	reply := ConnectTypeSyncReply(request, 6, 1235)
+	if want := mustHex(t, "080610d309b201070a020807820200"); !bytes.Equal(reply, want) {
+		t.Fatalf("connect type sync reply %x, want %x", reply, want)
+	}
+	if ConnectTypeSyncReply(reply, 7, 1236) != nil || ConnectTypeSyncReply(ControlHandshake(1, 1234, nil), 7, 1236) != nil {
+		t.Fatal("answered a message that is not a connect_type_sync request")
+	}
+}
+
+func TestControlledPeerAnswersInitialGreeting(t *testing.T) {
+	if ControlHandshakeReply(ControlHandshake(0, 1234, nil), 1, 1234) != nil {
+		t.Fatal("answered the unnumbered greeting")
+	}
+	greeting := ControlHandshake(1, 1234, nil)
+	reply := ControlHandshakeReply(greeting, 1, 1235)
+	if len(reply) == 0 || ControlEcho(reply, 3, 1236) == nil {
+		t.Fatal("controller could not finish the handshake")
 	}
 }
 

@@ -44,17 +44,18 @@ compatibility profile. The environment variables are `UULINK_CLIENT_VN`,
 `UULINK_CLIENT_VC`, and `UULINK_STREAMER_VERSION`. All connection paths, including
 reconnections and additional pooled sessions, use the same resolution rules.
 
-The bundled defaults are macOS `4.48.4` / build `636`, Windows `4.48.4` / build
-`6020`, and streamer `V4.14.2`. These are known compatibility baselines, not a
-claim that every future official release remains compatible without changes. A
+The bundled defaults are macOS `4.54.0` / build `647` / streamer `V5.4.1`, and
+Windows `4.52.1.7989` / build `7989` / streamer `V5.2.1.999.165780`. The Windows
+client reports its version name with the build number included. These are known
+compatibility baselines, not a claim that every future official release remains compatible without changes. A
 newer version string alone does not implement new upstream protocol features.
 
 `client_profile` can override `package_name`, `channel`, `language`, `country`,
 `release`, `operator`, `user_agent_os`, `user_agent_suffix`, and
 `websocket_user_agent`. The HTTP User-Agent is generated from the resolved version
-and build number. `signing_key` overrides the API protocol signing material for
-both normal API calls and relay reports; it is normally left unset. It is not a
-replacement for the account's login token. Profile values are not shared with a
+and build number. `signing_key` overrides the REST API signing key. Relay reports
+use a separate protocol key. Leave the override unset for normal use. Account
+login still requires a token. Profile values are not shared with a
 peer or included in published share configurations.
 
 ## Device registration
@@ -451,7 +452,21 @@ accepts `"official":true` when starting a same-account `connect` or `serve`
 tunnel. Both directions share the normal target-host and allowed-port policy.
 The official mode uses one session and supports TCP. Its FILE channel carries
 the port-mapping protobuf with SYN, SYN_ACK, DATA, DATA_ACK and FIN. The sender
-waits for SYN_ACK. The receiver acknowledges DATA after writing it to TCP.
+waits for SYN_ACK. uulink acknowledges DATA after writing it to TCP and limits
+its send window only for peers that acknowledge DATA themselves. UU Remote 4.54.0
+sends no DATA_ACK, so flow control then relies on SCTP. Either side closes a
+stream when more than 8 MiB waits for a slow TCP reader.
+
+A FIN closes the whole stream in official mode. There is no half-close: UU Remote
+cancels its TCP connection on FIN, so an application that sends a request, shuts
+down its write side and then waits for the reply gets no reply. Data sent
+immediately before a close can also be lost on the UU Remote side. Use the native
+mode between two uulink peers when half-close matters.
+
+The controller announces the port-mapping connection type with
+`connect_type_sync` to Windows and macOS peers from version 4.54.0. A controlled
+uulink peer answers the same request.
+
 uulink controllers and controlled peers allocate outgoing stream IDs from
 separate ranges and reserve low IDs for peers that count up from one. Either
 end can open a connection for the same rule while the other is opening one.
@@ -465,7 +480,14 @@ and QUIC. It also opened the FILE channel over SCTP when uulink answered with
 SCTP alone. A mapping initiated by the uulink controlled peer in that desktop
 session timed out. A separate three-round test paired this build with v0.4.1
 and swapped controller roles. Both ends opened the same rule concurrently.
-All twelve 8 MiB transfers completed TCP half-close and matched SHA-256.
+All twelve 8 MiB transfers completed TCP half-close and matched SHA-256. That
+build still kept official streams half-open after FIN.
+
+On December 31, 2026, the uulink controller was tested against the official macOS
+4.54.0 (647) controlled client. A 20 MiB upload, a 60 MiB download and a 4 MiB
+echo completed. Earlier builds stalled an upload after 128 DATA frames because
+they waited for DATA_ACK. The official client in the controller role has not been
+tested with 4.54.0.
 
 ## Protocol experiments
 

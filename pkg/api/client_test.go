@@ -116,6 +116,10 @@ func TestReportRequestUsesConfiguredHTTPClient(t *testing.T) {
 		if request.Header.Get("x-report-token") != "report-token" {
 			t.Fatalf("report token header = %q", request.Header.Get("x-report-token"))
 		}
+		signed := map[string]string{"x-param-nonce": request.Header.Get("x-param-nonce"), "x-param-sv": "V7.0.0"}
+		if want := auth.SignWithKey(auth.RelayReportSigningKey, http.MethodGet, request.URL.String(), signed, ""); request.Header.Get("x-param-sign") != want {
+			t.Fatal("report is not signed with the relay report key")
+		}
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			Body:       io.NopCloser(strings.NewReader(`{"code":0,"data":{}}`)),

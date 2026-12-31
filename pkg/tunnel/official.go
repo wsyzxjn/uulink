@@ -26,6 +26,9 @@ type officialMapping struct {
 	streamBase uint32
 	nextStream atomic.Uint32
 	seq        atomic.Uint64
+	// peerAcks is set by the first DATA_ACK. UU Remote never sends one, so the
+	// send window only applies to uulink peers.
+	peerAcks atomic.Bool
 }
 
 type officialStream struct {
@@ -138,6 +141,7 @@ func (m *officialMapping) receive(raw []byte) {
 		}
 		stream.enqueue(frame.Payload)
 	case gvpb.TypeDataAck:
+		m.peerAcks.Store(true)
 		select {
 		case <-stream.window:
 		default:
@@ -229,11 +233,25 @@ func (s *officialStream) Write(buf []byte) (int, error) {
 		return 0, s.finish()
 	}
 	select {
-	case s.window <- struct{}{}:
 	case <-s.ctx.Done():
 		return 0, net.ErrClosed
 	case <-s.writeDeadline.Done():
 		return 0, os.ErrDeadlineExceeded
+	default:
+	}
+	select {
+	case s.window <- struct{}{}:
+	default:
+		if !s.mapping.peerAcks.Load() {
+			break
+		}
+		select {
+		case s.window <- struct{}{}:
+		case <-s.ctx.Done():
+			return 0, net.ErrClosed
+		case <-s.writeDeadline.Done():
+			return 0, os.ErrDeadlineExceeded
+		}
 	}
 	if err := s.send(gvpb.TypeData, buf); err != nil {
 		return 0, err

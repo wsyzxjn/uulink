@@ -440,8 +440,8 @@ func (c *Client) JoinRoomContext(ctx context.Context, deviceID string, forceJoin
 // RoomJoinResponse holds parsed room join data.
 type RoomJoinResponse struct {
 	RoomID    string         `json:"room_id"`
-	NRDAuth   string         `json:"nrd_auth"`   // X-NRD-AUTH token for signaling
-	ReconnKey string         `json:"reconn_key"` // X-NRD-RECONN-KEY for reconnection
+	NRDAuth   string         `json:"nrd_auth"`   // X-Param-Auth token for signaling
+	ReconnKey string         `json:"reconn_key"` // X-Param-Reconn-Key for reconnection
 	Gateways  []string       `json:"gateways"`   // signaling gateway URLs
 	RawData   map[string]any `json:"-"`          // full response data for debugging
 }

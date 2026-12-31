@@ -8,16 +8,20 @@ import (
 	"strings"
 )
 
-// Compatibility defaults are from the working macOS 4.48.4 (636) and Windows
-// 4.48.4 (6020) clients. They are protocol identities, not claims about the
+// Compatibility defaults are from the working macOS 4.54.0 (647) and Windows
+// 4.52.1 (7989) clients. They are protocol identities, not claims about the
 // host hardware.
 const (
 	DefaultAPIBaseURL         = "https://api.nrd.nie.163.com"
-	DefaultStreamerVersion    = "V4.14.2"
+	DefaultStreamerVersion    = "V5.4.1"
+	windowsStreamerVersion    = "V5.2.1.999.165780"
 	DefaultWebSocketUserAgent = "WebSocket++/0.8.2"
 	defaultSigningKey         = "alWiSzXZTLu3WfFnw13uBru3"
-	WindowsPlatform           = 1
-	MacPlatform               = 4
+	// RelayReportSigningKey signs streamer requests to the relay report service,
+	// which rejects signatures made with the REST API key.
+	RelayReportSigningKey = "jcZHLXf8gCrbmeM4Y2yIQGTy"
+	WindowsPlatform       = 1
+	MacPlatform           = 4
 )
 
 // ClientProfile overrides the upstream client identity without changing login IDs.
@@ -56,15 +60,15 @@ func (c *Config) identityFor(goos string) Identity {
 		}
 	}
 	i := Identity{Platform: p, ClientProfile: c.ClientProfile, VersionName: c.VersionName, VersionCode: c.VersionCode, StreamerVersion: c.StreamerVersion}
-	vn, vc, uaOS, suffix := "4.48.4", "636", "macOS 27.0.0", " Alamofire/5.7.1"
+	vn, vc, streamer, uaOS, suffix := "4.54.0", "647", DefaultStreamerVersion, "macOS 27.0.0", " Alamofire/5.7.1"
 	if p == WindowsPlatform {
-		vn, vc, uaOS, suffix = "4.48.4", "6020", "Windows 10", ""
+		vn, vc, streamer, uaOS, suffix = "4.52.1.7989", "7989", windowsStreamerVersion, "Windows 10", ""
 	}
 	for _, value := range []struct {
 		dst      *string
 		fallback string
 	}{
-		{&i.WebSocketUserAgent, DefaultWebSocketUserAgent}, {&i.VersionName, vn}, {&i.VersionCode, vc}, {&i.StreamerVersion, DefaultStreamerVersion},
+		{&i.WebSocketUserAgent, DefaultWebSocketUserAgent}, {&i.VersionName, vn}, {&i.VersionCode, vc}, {&i.StreamerVersion, streamer},
 		{&i.PackageName, "com.netease.uuremote"}, {&i.Channel, "gwqd"},
 		{&i.Language, "zh-CN"}, {&i.Country, "CN"}, {&i.Release, "prod"},
 		{&i.Operator, "None"}, {&i.SigningKey, defaultSigningKey},
